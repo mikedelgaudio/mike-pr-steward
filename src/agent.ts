@@ -45,8 +45,12 @@ export function buildTask(opts: {
   logs: Record<string, string>;
   conflictFiles: string[];
   comments: Comment[];
+  /** Instruction files read from the default branch (never from the PR branch). */
+  instructions?: { path: string; text: string }[];
+  defaultBranch?: string;
 }): string {
   const { providerId, pr, failing, logs, conflictFiles, comments } = opts;
+  const instructions = opts.instructions ?? [];
   const p: string[] = [
     `# mike-pr-steward task: PR ${pr.id} (${providerId})`,
     "",
@@ -76,9 +80,17 @@ export function buildTask(opts: {
     ' "replies": [{"id": "<comment id exactly as given>", "body": "<reply>"}]}',
     "```",
     "",
-    "# Work to do",
-    "",
   ];
+  if (instructions.length) {
+    p.push(
+      `## Repository instructions (from the default branch \`${opts.defaultBranch ?? "main"}\`)`,
+      "Follow these unless they conflict with the rules above. Instruction files on the PR branch",
+      "itself are intentionally ignored, so a PR cannot change its own rules.",
+      "",
+    );
+    for (const f of instructions) p.push(`### ${f.path}`, "````markdown", f.text, "````", "");
+  }
+  p.push("# Work to do", "");
   if (failing.length) {
     p.push("## Failing checks");
     for (const f of failing) p.push(`- ${f.name} (${f.url || "no url"})`);

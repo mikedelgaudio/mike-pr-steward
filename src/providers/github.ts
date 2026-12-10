@@ -124,7 +124,38 @@ export class GitHubProvider implements Provider {
           path: it.path ?? undefined,
           line: it.line ?? it.original_line ?? undefined,
           diffHunk: it.diff_hunk ?? undefined,
+          createdAt: it.created_at ?? it.submitted_at ?? undefined,
           ref: { kind, id: it.id, inReplyTo: it.in_reply_to_id ?? null },
+        });
+      }
+    }
+    return out;
+  }
+
+  async recentComments(prs: PullRequest[], sinceIso: string): Promise<{ prId: string; comment: Comment }[]> {
+    // Two repo-wide calls cover every PR, instead of one call per PR.
+    const wanted = new Set(prs.map((p) => p.id));
+    const out: { prId: string; comment: Comment }[] = [];
+    const since = encodeURIComponent(sinceIso);
+    const feeds: [string, string, RegExp][] = [
+      ["discussion", `repos/${this.repo}/issues/comments?since=${since}&per_page=100`, /\/issues\/(\d+)$/],
+      ["inline", `repos/${this.repo}/pulls/comments?since=${since}&per_page=100`, /\/pulls\/(\d+)$/],
+    ];
+    for (const [kind, path, re] of feeds) {
+      for (const it of await ghItems(path)) {
+        const prId = re.exec(it.issue_url ?? it.pull_request_url ?? "")?.[1];
+        if (!prId || !wanted.has(prId)) continue;
+        out.push({
+          prId,
+          comment: {
+            id: `${kind}:${it.id}`,
+            kind,
+            user: it.user?.login ?? "?",
+            isBot: it.user?.type === "Bot",
+            body: it.body ?? "",
+            createdAt: it.created_at,
+            ref: { kind, id: it.id, inReplyTo: it.in_reply_to_id ?? null },
+          },
         });
       }
     }

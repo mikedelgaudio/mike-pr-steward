@@ -70,6 +70,7 @@ export function mapThreads(threads: any[]): Comment[] {
         body: c.content ?? "",
         path,
         line,
+        createdAt: c.publishedDate ?? undefined,
         ref: { threadId: t.id, commentId: c.id, displayName: display },
       });
     }
@@ -242,6 +243,18 @@ export class AzureDevOpsProvider implements Provider {
   async comments(pr: PullRequest): Promise<Comment[]> {
     const data = await this.api(this.repoPath(`/pullrequests/${pr.id}/threads`));
     return mapThreads(data.value);
+  }
+
+  async recentComments(prs: PullRequest[], sinceIso: string): Promise<{ prId: string; comment: Comment }[]> {
+    // ADO has no repo-wide comment feed, so read each PR's threads.
+    const since = Date.parse(sinceIso);
+    const out: { prId: string; comment: Comment }[] = [];
+    for (const pr of prs) {
+      for (const c of await this.comments(pr)) {
+        if (c.createdAt && Date.parse(c.createdAt) > since) out.push({ prId: pr.id, comment: c });
+      }
+    }
+    return out;
   }
 
   async isTrusted(c: Comment): Promise<boolean> {

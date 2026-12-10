@@ -47,6 +47,26 @@ async function resetToBranch(dir: string, branch: string): Promise<void> {
   await git(["clean", "-fd"], dir);
 }
 
+const INSTRUCTION_FILE = /^(AGENTS\.md|CLAUDE\.md|\.github\/copilot-instructions\.md|\.github\/instructions\/[^/]+\.instructions\.md)$/;
+const MAX_INSTRUCTION_BYTES = 20_000;
+
+/** Read agent instruction files from the default branch, never from the PR branch. */
+export async function readDefaultBranchInstructions(dir: string, fallbackBranch: string) {
+  const head = await git(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], dir, {}, false);
+  const ref = head.code === 0 && head.stdout.trim() ? head.stdout.trim() : `origin/${fallbackBranch}`;
+  const files = (await git(["ls-tree", "-r", "--name-only", ref], dir, {}, false)).stdout
+    .split(/\r?\n/)
+    .filter((f) => INSTRUCTION_FILE.test(f));
+  const out: { path: string; text: string }[] = [];
+  for (const path of files) {
+    const r = await git(["show", `${ref}:${path}`], dir, {}, false);
+    if (r.code === 0) out.push({ path, text: r.stdout.slice(0, MAX_INSTRUCTION_BYTES) });
+  }
+  return { branch: ref.replace(/^origin\//, ""), files: out };
+}
+
+const mentions = (body: string, phrase: string) => !!phrase && body.toLowerCase().includes(phrase.toLowerCase());
+
 async function selectNewComments(provider: Provider, pr: PullRequest, st: { seen: string[] | null }, handleExisting: boolean) {
   const all = await provider.comments(pr);
   const allIds = all.map((c) => c.id);
@@ -89,11 +109,10 @@ export async function handlePr(ctx: Ctx, w: Watch, pr: PullRequest): Promise<Out
   }
   const st = ctx.state.pr(key);
 
-  const { fresh: comments, allIds } = await selectNewComments(provider, pr, st, cfg.handleExistingComments);
+  const { fresh, allIds } = await selectNewComments(provider, pr, st, cfg.handleExistingComments);
 
   // "@steward stop" from a trusted commenter: drop the label and step away.
-  const stop = cfg.stopCommand.toLowerCase();
-  const stopper = comments.find((c) => !c.isBot && c.body.toLowerCase().includes(stop));
+  const stopper = fresh.find((c) => !c.isBot && mentions(c.body, cfg.stopCommand));
   if (stopper) {
     log.info(`${key}: stop requested by @${stopper.user}`);
     if (!ctx.dryRun) {
@@ -103,6 +122,9 @@ export async function handlePr(ctx: Ctx, w: Watch, pr: PullRequest): Promise<Out
     ctx.state.release(key);
     return "stopped";
   }
+
+  // Start/stop commands are instructions to the steward, not review feedback.
+  const comments = fresh.filter((c) => !mentions(c.body, cfg.startCommand) && !mentions(c.body, cfg.stopCommand));
 
   if (st.gaveUp) return "idle";
 
@@ -161,7 +183,10 @@ export async function handlePr(ctx: Ctx, w: Watch, pr: PullRequest): Promise<Out
   let result: AgentResult | null = null;
   if (doChecks || conflictFiles.length || comments.length) {
     const logs = doChecks ? await provider.failedLogs(pr, failing, cfg.logTailLines) : {};
+    const instr = await readDefaultBranchInstructions(dir, pr.baseBranch);
     const task = buildTask({
+      instructions: instr.files,
+      defaultBranch: instr.branch,
       providerId: provider.id,
       pr,
       failing: doChecks ? failing : [],
@@ -217,25 +242,88 @@ export async function handlePr(ctx: Ctx, w: Watch, pr: PullRequest): Promise<Out
   return "worked";
 }
 
+/**
+ * Look for "@steward start" comments on open, unlabeled PRs and opt them in.
+ * Returns the keys of PRs that were started.
+ */
+async function processStartCommands(ctx: Ctx, w: Watch, prs: PullRequest[]): Promise<Set<string>> {
+  const { provider, cfg } = w;
+  const started = new Set<string>();
+  if (!cfg.startCommand) return started;
+  const now = new Date().toISOString();
+  // First run: only look back a few minutes so old comments don't trigger anything.
+  const since = ctx.state.lastStartScan(provider.id) ?? new Date(Date.now() - 10 * 60_000).toISOString();
+  const candidates = prs.filter((p) => !hasLabel(p, cfg.label) && !p.isFork);
+  if (candidates.length) {
+    const byId = new Map(candidates.map((p) => [p.id, p]));
+    for (const { prId, comment } of await provider.recentComments(candidates, since)) {
+      const pr = byId.get(prId);
+      const key = `${provider.id}#${prId}`;
+      const handledId = `${key}|${comment.id}`;
+      if (!pr || hasLabel(pr, cfg.label) || ctx.state.startHandled(handledId)) continue;
+      if (comment.isBot || comment.body.includes(provider.marker) || !mentions(comment.body, cfg.startCommand)) continue;
+      if (!(await provider.isTrusted(comment))) {
+        log.info(`${key}: ignoring start request from untrusted @${comment.user}`);
+        continue;
+      }
+      log.info(`${key}: start requested by @${comment.user}`);
+      ctx.state.markStartHandled(handledId);
+      if (ctx.dryRun) continue;
+      await provider.addLabel(pr, cfg.label);
+      pr.labels.push(cfg.label);
+      ctx.state.unrelease(key);
+      await provider.reply(pr, comment, `On it. I'll watch this PR for failing checks, merge conflicts, and review feedback. Comment \`${cfg.stopCommand}\` or remove the \`${cfg.label}\` label to stop me.`);
+      started.add(key);
+    }
+  }
+  ctx.state.setStartScan(provider.id, now);
+  return started;
+}
+
 export async function tick(ctx: Ctx, watches: Watch[]): Promise<void> {
   for (const w of watches) {
     const { provider, cfg } = w;
     let prs: PullRequest[];
     try {
-      prs = await provider.listOpen(cfg.start === "label" ? cfg.label : undefined);
+      // Unlabeled PRs are needed too, for auto mode and start commands.
+      const needAll = cfg.start === "auto" || !!cfg.startCommand;
+      prs = await provider.listOpen(needAll ? undefined : cfg.label);
     } catch (e) {
       log.error(`${provider.id}: listing PRs failed: ${(e as Error).message}`);
       continue;
     }
-    const open = new Set(prs.map((p) => `${provider.id}#${p.id}`));
+    const keyOf = (p: PullRequest) => `${provider.id}#${p.id}`;
+    const open = new Set(prs.map(keyOf));
+
+    // Auto mode, first run: remember what's already open so only new activity starts it.
+    if (cfg.start === "auto" && !ctx.state.hasBaseline(provider.id)) {
+      const entries: Record<string, { sha: string; draft: boolean }> = {};
+      for (const p of prs) if (!hasLabel(p, cfg.label)) entries[keyOf(p)] = { sha: p.headSha, draft: p.isDraft };
+      ctx.state.setBaseline(provider.id, entries);
+      const n = Object.keys(entries).length;
+      if (n) log.info(`${provider.id}: auto mode first run: ${n} existing PR(s) will start on their next push`);
+    }
+
+    try {
+      await processStartCommands(ctx, w, prs);
+    } catch (e) {
+      log.error(`${provider.id}: checking start commands failed: ${(e as Error).message}`);
+    }
+
     const watched = new Set<string>();
     for (const pr of prs) {
-      const key = `${provider.id}#${pr.id}`;
+      const key = keyOf(pr);
       try {
         let labeled = hasLabel(pr, cfg.label);
         if (labeled) {
           ctx.state.unrelease(key);
-        } else if (cfg.start === "auto" && !ctx.state.isReleased(key) && (await eligibleForAuto(provider, cfg, pr))) {
+          ctx.state.forgetBaseline(provider.id, key);
+        } else if (
+          cfg.start === "auto" &&
+          !ctx.state.isReleased(key) &&
+          !ctx.state.isPreexisting(provider.id, key, pr.headSha, pr.isDraft) &&
+          (await eligibleForAuto(provider, cfg, pr))
+        ) {
           log.info(`${key}: auto-starting`);
           if (!ctx.dryRun) {
             await provider.addLabel(pr, cfg.label);
@@ -248,7 +336,7 @@ export async function tick(ctx: Ctx, watches: Watch[]): Promise<void> {
         if ((await handlePr(ctx, w, pr)) === "stopped") watched.delete(key);
       } catch (e) {
         log.error(`${key}: ${(e as Error).stack ?? e}`);
-        watched.add(key); // keep state on transient errors
+        if (hasLabel(pr, cfg.label)) watched.add(key); // keep state on transient errors
       }
       ctx.state.save();
     }

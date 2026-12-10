@@ -21,12 +21,15 @@ extra_allowed_tools = []
 [defaults]
 label = "mike-pr-steward-watching"
 # "label": only PRs someone adds the label to.
-# "auto":  label eligible PRs automatically (non-draft, not from a fork, not a bot,
-#          author has write access), like PR Steward's "On" setting.
+# "auto":  label eligible PRs automatically when they're opened, reopened, marked ready,
+#          or pushed to (non-draft, not from a fork, not a bot, author has write
+#          access), like PR Steward's "On" setting. PRs already open on the first
+#          run start at their next push.
 start = "label"
 # With start = "auto", limit to these authors. "@me" = the signed-in account.
 authors = ["@me"]
-# A trusted comment containing this removes the label and stops the steward.
+# A trusted comment containing these starts or stops the steward on a PR.
+start_command = "@steward start"    # "" turns start-by-comment off
 stop_command = "@steward stop"
 include_drafts = false
 handle_existing_comments = true

@@ -32,6 +32,9 @@ export class ClaudeAgent implements Agent {
       "--output-format", "json",
       // dontAsk: anything not explicitly allowed is denied, never prompted.
       "--permission-mode", "dontAsk",
+      // Ignore the PR branch's CLAUDE.md, hooks, skills and project settings; repo
+      // instructions come from the default branch via the task file instead.
+      "--safe-mode",
     ];
     if (this.cfg.maxBudgetUsd) args.push("--max-budget-usd", String(this.cfg.maxBudgetUsd));
     if (this.cfg.model) args.push("--model", this.cfg.model);

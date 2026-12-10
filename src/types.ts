@@ -43,6 +43,8 @@ export interface Comment {
   path?: string;
   line?: number;
   diffHunk?: string;
+  /** ISO timestamp the comment was posted. */
+  createdAt?: string;
   /** Provider-specific data needed to reply. */
   ref: unknown;
 }
@@ -58,6 +60,8 @@ export interface Provider {
   checks(pr: PullRequest): Promise<Check[]>;
   failedLogs(pr: PullRequest, failing: Check[], tailLines: number): Promise<Record<string, string>>;
   comments(pr: PullRequest): Promise<Comment[]>;
+  /** Comments posted since `sinceIso` on any of `prs` (used to spot start commands). */
+  recentComments(prs: PullRequest[], sinceIso: string): Promise<{ prId: string; comment: Comment }[]>;
   isTrusted(c: Comment): Promise<boolean>;
   authorCanWrite(pr: PullRequest): Promise<boolean>;
   currentUserId(): Promise<string>;

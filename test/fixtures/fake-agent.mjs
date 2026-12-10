@@ -13,7 +13,9 @@ if (args.includes("--version")) {
 const isClaude = args.includes("--output-format") && args[args.indexOf("--output-format") + 1] === "json";
 
 // Guardrail flags must always be present.
-const required = isClaude ? ["--disallowedTools", "Bash(git push:*)"] : ["--disable-builtin-mcps", "--deny-tool=shell(git push)"];
+const required = isClaude
+  ? ["--disallowedTools", "Bash(git push:*)", "--safe-mode"]
+  : ["--disable-builtin-mcps", "--deny-tool=shell(git push)", "--no-custom-instructions"];
 for (const r of required) {
   if (!args.includes(r)) {
     console.error(`missing guardrail ${r}`);

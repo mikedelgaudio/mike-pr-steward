@@ -35,6 +35,8 @@ export class CopilotAgent implements Agent {
       "--no-auto-update",
       // The steward, not the agent, talks to GitHub: no built-in GitHub MCP tools.
       "--disable-builtin-mcps",
+      // Repo instructions come from the default branch via the task file, never the PR branch.
+      "--no-custom-instructions",
     ];
     if (this.cfg.model) args.push("--model", this.cfg.model);
     if (this.cfg.maxAiCredits) args.push("--max-ai-credits", String(this.cfg.maxAiCredits));

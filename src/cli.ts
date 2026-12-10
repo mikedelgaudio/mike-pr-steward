@@ -70,7 +70,7 @@ async function main(): Promise<void> {
 
   for (const { provider, cfg: w } of watches) {
     log.info(`watching ${provider.id} (start=${w.start}, label "${w.label}", agent ${agent.name})`);
-    if (w.start === "auto" && !dryRun) await provider.ensureLabel(w.label).catch(() => {});
+    if (!dryRun) await provider.ensureLabel(w.label).catch(() => {});
   }
 
   let stopping = false;

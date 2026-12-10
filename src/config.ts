@@ -13,6 +13,8 @@ export interface WatchConfig {
   authors: string[];
   /** A trusted comment containing this phrase removes the label and stops the steward. */
   stopCommand: string;
+  /** A trusted comment containing this phrase adds the label and starts the steward ("" disables). */
+  startCommand: string;
   includeDrafts: boolean;
   handleExistingComments: boolean;
   maxRunsPerPr: number;
@@ -85,6 +87,7 @@ export function parseConfig(text: string): Config {
       start: pick(w.start, d.start, "label"),
       authors: pick(w.authors, d.authors, []),
       stopCommand: pick(w.stop_command, d.stop_command, "@steward stop"),
+      startCommand: pick(w.start_command, d.start_command, "@steward start"),
       includeDrafts: pick(w.include_drafts, d.include_drafts, false),
       handleExistingComments: pick(w.handle_existing_comments, d.handle_existing_comments, true),
       maxRunsPerPr: pick(w.max_runs_per_pr, d.max_runs_per_pr, 6),
