@@ -281,30 +281,38 @@ const SLEEP = 3000;
 async function timedTwoPrRun(name: string, maxParallel: number) {
   const s = setup(name, { branches: ["feature", "feature2"], maxParallel });
   for (const p of s.provider.prs) p.comments = [review(`inline:${p.id}`)];
+  const timelineFile = join(s.ctx.workdir, "agent-timeline.txt");
   process.env.FAKE_AGENT_SLEEP_MS = String(SLEEP);
-  const t0 = Date.now();
+  process.env.FAKE_AGENT_TIMELINE_FILE = timelineFile;
   try {
     await s.poll();
   } finally {
     delete process.env.FAKE_AGENT_SLEEP_MS;
+    delete process.env.FAKE_AGENT_TIMELINE_FILE;
   }
-  return { ...s, elapsed: Date.now() - t0 };
+  // [start, end] of each agent run, sorted by start, so tests check real overlap
+  // instead of total wall-clock time (which includes slow git setup on Windows).
+  const runs = readFileSync(timelineFile, "utf8").trim().split("\n")
+    .map((l) => l.split(" ").map(Number)).sort((a, b) => a[0] - b[0]);
+  return { ...s, runs };
 }
 
 test("works on several PRs at once with no limit, each in its own worktree", async () => {
-  const { origin, provider, ctx, elapsed } = await timedTwoPrRun("parallel", 0);
+  const { origin, provider, ctx, runs } = await timedTwoPrRun("parallel", 0);
   assert.equal(provider.posted.length, 2, "both PRs should be pushed");
   assert.equal(sh(origin, "log", "-1", "--format=%s", "refs/heads/feature"), "steward: address review");
   assert.equal(sh(origin, "log", "-1", "--format=%s", "refs/heads/feature2"), "steward: address review");
-  assert.ok(elapsed < SLEEP * 2 - 500, `expected the two runs to overlap, took ${elapsed}ms`);
+  assert.equal(runs.length, 2);
+  assert.ok(runs[1][0] < runs[0][1], `expected the two agent runs to overlap: ${JSON.stringify(runs)}`);
   assert.ok(existsSync(worktreeDir(ctx.workdir, provider.id, "1")));
   assert.ok(existsSync(worktreeDir(ctx.workdir, provider.id, "2")));
 });
 
 test("a parallel limit of 1 runs PRs one after another", async () => {
-  const { provider, elapsed } = await timedTwoPrRun("serial", 1);
+  const { provider, runs } = await timedTwoPrRun("serial", 1);
   assert.equal(provider.posted.length, 2);
-  assert.ok(elapsed >= SLEEP * 2, `expected sequential runs, took ${elapsed}ms`);
+  assert.equal(runs.length, 2);
+  assert.ok(runs[1][0] >= runs[0][1], `expected sequential agent runs: ${JSON.stringify(runs)}`);
 });
 
 test("a PR that is still being worked on is not picked up twice", async () => {

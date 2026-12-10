@@ -26,7 +26,9 @@ for (const r of required) {
 const task = readFileSync(".steward-task.md", "utf8");
 if (process.env.FAKE_AGENT_PID_FILE) writeFileSync(process.env.FAKE_AGENT_PID_FILE, String(process.pid));
 if (process.env.FAKE_AGENT_ARGS_FILE) writeFileSync(process.env.FAKE_AGENT_ARGS_FILE, JSON.stringify(args));
+const t0 = Date.now();
 if (process.env.FAKE_AGENT_SLEEP_MS) await new Promise((r) => setTimeout(r, Number(process.env.FAKE_AGENT_SLEEP_MS)));
+if (process.env.FAKE_AGENT_TIMELINE_FILE) appendFileSync(process.env.FAKE_AGENT_TIMELINE_FILE, `${t0} ${Date.now()}\n`);
 const commentId = /\[id=([^\s\]]+)/.exec(task)?.[1];
 
 const conflictSection = task.split("## Merge conflict")[1]?.split("Resolve every")[0] ?? "";
