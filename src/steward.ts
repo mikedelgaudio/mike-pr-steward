@@ -289,6 +289,11 @@ export async function workPr(
   }
   // Last point to back out: once a push starts it can't be undone.
   if (await cancelled(dir)) return;
+  if (!ctx.dryRun && !(await provider.isOpen(pr))) {
+    await discardRun(dir, sha);
+    log.info(`${key}: PR was merged or closed while the agent ran; changes discarded, nothing pushed`);
+    return;
+  }
 
   // Throw away anything the agent left half-done.
   if (existsSync(await gitPath(dir, "MERGE_HEAD"))) {
@@ -394,6 +399,7 @@ export async function tick(ctx: Ctx, watches: Watch[]): Promise<void> {
     const keyOf = (p: PullRequest) => `${provider.id}#${p.id}`;
     const open = new Set(prs.map(keyOf));
 
+
     // Auto mode, first run: remember what's already open so only new activity starts it.
     if (cfg.start === "auto" && !ctx.state.hasBaseline(provider.id)) {
       const entries: Record<string, { sha: string; draft: boolean }> = {};
@@ -455,12 +461,19 @@ export async function tick(ctx: Ctx, watches: Watch[]): Promise<void> {
       ctx.state.save();
     }
 
+    const prIdOf = (k: string) => k.slice(provider.id.length + 1);
+
+    // A run whose PR was merged, closed, or unlabeled mid-run is cancelled so it can't push
+    // afterwards; its worktree is removed once it has stopped.
+    for (const j of ctx.runner.jobs()) {
+      if (!j.key.startsWith(provider.id + "#") || watched.has(j.key) || j.cancelling) continue;
+      log.info(`${j.key}: PR was ${open.has(j.key) ? "unlabeled" : "merged or closed"}; cancelling its run`);
+      void ctx.runner.cancel(j.key).then(() => removeWorktree(ctx, provider.id, prIdOf(j.key)).catch(() => {}));
+    }
+
     for (const k of ctx.state.reconcile(provider.id, watched, open)) {
       log.info(`${k}: no longer watched`);
-      if (!ctx.runner.isBusy(k)) {
-        const prId = k.slice(provider.id.length + 1);
-        await removeWorktree(ctx, provider.id, prId).catch(() => {});
-      }
+      if (!ctx.runner.isBusy(k)) await removeWorktree(ctx, provider.id, prIdOf(k)).catch(() => {});
     }
     ctx.state.save();
   }

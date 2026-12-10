@@ -188,6 +188,13 @@ extra_allowed_tools = ["shell(acme:*)"]       # the agent may only run commands 
 
 These go to the agent as instructions from you, ahead of the repo's own `AGENTS.md` (which is read from the default branch). Files are re-read on every run, so edits apply right away. Any command the instructions mention also needs an allow rule in the agent's syntax: `shell(acme:*)` for Copilot CLI, `Bash(acme:*)` for Claude Code.
 
+### When a PR is merged, closed, or unlabeled
+
+- The next poll stops watching it: its working state is forgotten and its worktree is deleted. The repo's shared clone is kept for other PRs.
+- If a run is still going, it's cancelled: the agent is stopped, its changes are discarded, and nothing is pushed. Removing the label mid-run works the same way.
+- Right before every push it checks the PR is still open, so a merge in the last seconds of a run can't recreate the branch or add commits to a merged PR.
+- The label is left on merged PRs. If a closed PR is reopened, auto mode picks it up again.
+
 ## Day-to-day
 
 | You want to... | Do this |

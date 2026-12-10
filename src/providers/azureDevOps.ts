@@ -206,6 +206,15 @@ export class AzureDevOpsProvider implements Provider {
     await this.api(this.repoPath(`/pullrequests/${pr.id}/labels/${encodeURIComponent(label)}`), { method: "DELETE" });
   }
 
+  async isOpen(pr: PullRequest): Promise<boolean> {
+    try {
+      const p = await this.api(this.repoPath(`/pullrequests/${pr.id}`));
+      return String(p.status ?? "active").toLowerCase() === "active";
+    } catch {
+      return true; // can't tell: don't block (the push is still never forced)
+    }
+  }
+
   async checks(pr: PullRequest): Promise<Check[]> {
     const raw = pr.raw as any;
     const statuses = await this.api(this.repoPath(`/pullrequests/${pr.id}/statuses`));

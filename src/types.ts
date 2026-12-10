@@ -57,6 +57,8 @@ export interface Provider {
 
   /** Open PRs. With onlyLabel set, providers may filter server-side. */
   listOpen(onlyLabel?: string): Promise<PullRequest[]>;
+  /** Is the PR still open right now (not merged, closed, or abandoned)? */
+  isOpen(pr: PullRequest): Promise<boolean>;
   checks(pr: PullRequest): Promise<Check[]>;
   failedLogs(pr: PullRequest, failing: Check[], tailLines: number): Promise<Record<string, string>>;
   comments(pr: PullRequest): Promise<Comment[]>;

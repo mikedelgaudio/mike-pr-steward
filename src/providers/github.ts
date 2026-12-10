@@ -83,6 +83,12 @@ export class GitHubProvider implements Provider {
     return ((await ghJson<any[]>(args)) ?? []).map(mapPr);
   }
 
+  async isOpen(pr: PullRequest): Promise<boolean> {
+    const r = await gh(["api", `repos/${this.repo}/pulls/${pr.id}`, "--jq", ".state"], false);
+    // If we can't tell, say open: the push itself is still never forced.
+    return r.code !== 0 || r.stdout.trim() === "open";
+  }
+
   async checks(pr: PullRequest): Promise<Check[]> {
     return mapRollup((pr.raw as any).statusCheckRollup);
   }

@@ -25,6 +25,7 @@ const sh = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, 
 const LABEL = "mike-pr-steward-watching";
 
 interface FakePr {
+  closed?: boolean;
   id: string;
   branch: string;
   labels: string[];
@@ -50,7 +51,7 @@ class FakeProvider implements Provider {
 
   async listOpen(onlyLabel?: string): Promise<PullRequest[]> {
     return this.prs
-      .filter((p) => !onlyLabel || p.labels.includes(onlyLabel))
+      .filter((p) => !p.closed && (!onlyLabel || p.labels.includes(onlyLabel)))
       .map((p) => ({
         id: p.id, title: `PR ${p.id}`, url: `http://x/${p.id}`, headBranch: p.branch, baseBranch: "main",
         headSha: sh(this.origin, "rev-parse", `refs/heads/${p.branch}`),
@@ -58,6 +59,7 @@ class FakeProvider implements Provider {
         author: "mike", authorId: "mike", authorIsBot: false, raw: {},
       }));
   }
+  async isOpen(pr: PullRequest) { return !this.find(pr).closed; }
   async checks(pr: PullRequest) { return this.find(pr).checks; }
   async failedLogs() { return {}; }
   async comments(pr: PullRequest) { return this.find(pr).comments; }
@@ -344,6 +346,14 @@ async function waitFor(cond: () => boolean, ms = 15000) {
     await sleep(50);
   }
 }
+/** Latest commit subject in a worktree, or "" if it doesn't exist yet. */
+const lastCommit = (dir: string) => {
+  try {
+    return existsSync(dir) ? sh(dir, "log", "-1", "--format=%s") : "";
+  } catch {
+    return "";
+  }
+};
 const alive = (pid: number) => {
   try {
     process.kill(pid, 0);
@@ -432,4 +442,61 @@ test("steward-side instructions and allowed commands reach the agent, ahead of t
   assert.ok(task.indexOf("acme dev exec") > owner);
   assert.ok(task.indexOf("MAIN BRANCH RULES") > task.indexOf("acme dev exec"), "owner instructions come before the repo's");
   assert.ok(JSON.parse(readFileSync(argsFile, "utf8")).includes("--allow-tool=shell(acme:*)"));
+});
+
+test("a PR merged mid-run is cancelled on the next poll and nothing is pushed", async () => {
+  const { origin, provider, ctx, watches } = setup("merged-poll");
+  provider.pr1.comments = [review("inline:1")];
+  const before = head(origin);
+  process.env.FAKE_AGENT_SLEEP_AFTER_COMMIT_MS = "30000";
+  try {
+    await tick(ctx, watches);
+    await waitFor(() => lastCommit(worktreeDir(ctx.workdir, provider.id, "1")) === "steward: address review");
+    provider.pr1.closed = true; // merged on GitHub
+    await tick(ctx, watches);
+    await ctx.runner.idle();
+    await waitFor(() => !existsSync(worktreeDir(ctx.workdir, provider.id, "1")), 5000);
+  } finally {
+    delete process.env.FAKE_AGENT_SLEEP_AFTER_COMMIT_MS;
+  }
+  assert.equal(head(origin), before, "no push after merge");
+  assert.equal(provider.posted.length + provider.replies.length, 0);
+  assert.ok(!existsSync(worktreeDir(ctx.workdir, provider.id, "1")), "worktree cleaned up");
+});
+
+test("a PR merged just before the push is caught by the final check", async () => {
+  const { origin, provider, ctx, watches } = setup("merged-push");
+  provider.pr1.comments = [review("inline:1")];
+  const before = head(origin);
+  process.env.FAKE_AGENT_SLEEP_AFTER_COMMIT_MS = "1500";
+  try {
+    await tick(ctx, watches);
+    await waitFor(() => lastCommit(worktreeDir(ctx.workdir, provider.id, "1")) === "steward: address review");
+    provider.pr1.closed = true; // merged, but no poll happens before the agent finishes
+    await ctx.runner.idle();
+  } finally {
+    delete process.env.FAKE_AGENT_SLEEP_AFTER_COMMIT_MS;
+  }
+  assert.equal(head(origin), before, "no push after merge");
+  assert.equal(provider.posted.length, 0);
+});
+
+test("removing the label mid-run cancels the run, like the real PR Steward", async () => {
+  const { origin, provider, ctx, watches } = setup("unlabel-midrun");
+  provider.pr1.comments = [review("inline:1")];
+  const before = head(origin);
+  process.env.FAKE_AGENT_SLEEP_AFTER_COMMIT_MS = "30000";
+  try {
+    await tick(ctx, watches);
+    await waitFor(() => lastCommit(worktreeDir(ctx.workdir, provider.id, "1")) === "steward: address review");
+    provider.pr1.labels = [];
+    const t0 = Date.now();
+    await tick(ctx, watches);
+    await ctx.runner.idle();
+    assert.ok(Date.now() - t0 < 10000, "the run is cancelled, not waited out");
+  } finally {
+    delete process.env.FAKE_AGENT_SLEEP_AFTER_COMMIT_MS;
+  }
+  assert.equal(head(origin), before);
+  assert.equal(provider.posted.length, 0);
 });
