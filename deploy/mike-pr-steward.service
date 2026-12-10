@@ -1,0 +1,15 @@
+# Linux (systemd user service):
+#   cp deploy/mike-pr-steward.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now mike-pr-steward
+#   journalctl --user -u mike-pr-steward -f
+[Unit]
+Description=mike-pr-steward (self-hosted PR steward)
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/env pr-steward --config %h/.mike-pr-steward/steward.toml
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,212 @@
+import { run } from "../exec.js";
+import type { Check, Comment, Provider, PullRequest } from "../types.js";
+import type { WatchConfig } from "../config.js";
+
+const FAIL_CONCLUSIONS = new Set(["FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"]);
+const PR_FIELDS =
+  "number,title,url,headRefName,baseRefName,headRefOid,isDraft,isCrossRepository,mergeable,statusCheckRollup,labels,author";
+
+async function gh(args: string[], check = true) {
+  return run("gh", args, { check, timeoutMs: 180_000 });
+}
+
+async function ghJson<T>(args: string[]): Promise<T> {
+  const out = (await gh(args)).stdout.trim();
+  return (out ? JSON.parse(out) : null) as T;
+}
+
+/** GET a paginated array endpoint, one object per element. */
+async function ghItems(path: string): Promise<any[]> {
+  const out = (await gh(["api", "--paginate", path, "--jq", ".[]"])).stdout;
+  return out
+    .split(/\r?\n/)
+    .filter((l) => l.trim())
+    .map((l) => JSON.parse(l));
+}
+
+/** Map GitHub's statusCheckRollup entries to neutral checks. Exported for tests. */
+export function mapRollup(rollup: any[] | null | undefined): Check[] {
+  return (rollup ?? []).map((c): Check => {
+    if (c.__typename === "CheckRun") {
+      const url = c.detailsUrl ?? "";
+      const runId = /\/actions\/runs\/(\d+)/.exec(url)?.[1];
+      const state =
+        c.status !== "COMPLETED"
+          ? "pending"
+          : FAIL_CONCLUSIONS.has(String(c.conclusion ?? "").toUpperCase())
+            ? "failed"
+            : "passed";
+      return { name: c.name ?? "check", state, url, logRef: runId };
+    }
+    const s = String(c.state ?? "").toUpperCase();
+    const state = s === "PENDING" || s === "EXPECTED" ? "pending" : s === "FAILURE" || s === "ERROR" ? "failed" : "passed";
+    return { name: c.context ?? "status", state, url: c.targetUrl ?? "" };
+  });
+}
+
+/** Map one `gh pr list --json` entry. Exported for tests. */
+export function mapPr(p: any): PullRequest {
+  const login: string = p.author?.login ?? "";
+  return {
+    id: String(p.number),
+    title: p.title,
+    url: p.url,
+    headBranch: p.headRefName,
+    baseBranch: p.baseRefName,
+    headSha: p.headRefOid,
+    isDraft: !!p.isDraft,
+    isFork: !!p.isCrossRepository,
+    conflicting: p.mergeable === "CONFLICTING" ? true : p.mergeable === "MERGEABLE" ? false : null,
+    labels: (p.labels ?? []).map((l: any) => l.name),
+    author: login,
+    authorId: login,
+    authorIsBot: !!p.author?.is_bot || login.endsWith("[bot]"),
+    raw: p,
+  };
+}
+
+export class GitHubProvider implements Provider {
+  readonly id: string;
+  readonly marker = "<!-- mike-pr-steward -->";
+  private repo: string;
+  private permCache = new Map<string, boolean>();
+  private me: string | null = null;
+
+  constructor(private cfg: WatchConfig) {
+    this.repo = cfg.repo!;
+    this.id = `github:${this.repo}`;
+  }
+
+  async listOpen(onlyLabel?: string): Promise<PullRequest[]> {
+    const args = ["pr", "list", "--repo", this.repo, "--state", "open", "--limit", "200", "--json", PR_FIELDS];
+    if (onlyLabel) args.push("--label", onlyLabel);
+    return ((await ghJson<any[]>(args)) ?? []).map(mapPr);
+  }
+
+  async checks(pr: PullRequest): Promise<Check[]> {
+    return mapRollup((pr.raw as any).statusCheckRollup);
+  }
+
+  async failedLogs(_pr: PullRequest, failing: Check[], tail: number): Promise<Record<string, string>> {
+    const logs: Record<string, string> = {};
+    const seen = new Set<string>();
+    for (const f of failing) {
+      if (!f.logRef || seen.has(f.logRef)) continue;
+      seen.add(f.logRef);
+      const r = await run("gh", ["run", "view", f.logRef, "--repo", this.repo, "--log-failed"], {
+        check: false,
+        timeoutMs: 180_000,
+      });
+      const text = r.code === 0 ? r.stdout : r.stderr;
+      logs[`GitHub Actions run ${f.logRef}`] = text.split(/\r?\n/).slice(-tail).join("\n");
+    }
+    return logs;
+  }
+
+  async comments(pr: PullRequest): Promise<Comment[]> {
+    const n = pr.id;
+    const out: Comment[] = [];
+    const sources: [string, string][] = [
+      ["inline", `repos/${this.repo}/pulls/${n}/comments`],
+      ["discussion", `repos/${this.repo}/issues/${n}/comments`],
+      ["review", `repos/${this.repo}/pulls/${n}/reviews`],
+    ];
+    for (const [kind, path] of sources) {
+      for (const it of await ghItems(path)) {
+        const body: string = it.body ?? "";
+        if (kind === "review" && !body.trim()) continue;
+        out.push({
+          id: `${kind}:${it.id}`,
+          kind,
+          user: it.user?.login ?? "?",
+          isBot: it.user?.type === "Bot",
+          body,
+          path: it.path ?? undefined,
+          line: it.line ?? it.original_line ?? undefined,
+          diffHunk: it.diff_hunk ?? undefined,
+          ref: { kind, id: it.id, inReplyTo: it.in_reply_to_id ?? null },
+        });
+      }
+    }
+    return out;
+  }
+
+  private async hasWrite(login: string): Promise<boolean> {
+    if (!this.permCache.has(login)) {
+      const r = await gh(["api", `repos/${this.repo}/collaborators/${login}/permission`, "--jq", ".permission"], false);
+      this.permCache.set(login, r.code === 0 && ["admin", "maintain", "write"].includes(r.stdout.trim()));
+    }
+    return this.permCache.get(login)!;
+  }
+
+  async isTrusted(c: Comment): Promise<boolean> {
+    if (this.cfg.trustedUsers.includes(c.user)) return true;
+    if (c.isBot) return this.cfg.includeBots;
+    if (this.cfg.trust === "any") return true;
+    if (this.cfg.trust === "list") return false;
+    return this.hasWrite(c.user);
+  }
+
+  async authorCanWrite(pr: PullRequest): Promise<boolean> {
+    return this.hasWrite(pr.author);
+  }
+
+  async currentUserId(): Promise<string> {
+    this.me ??= (await gh(["api", "user", "--jq", ".login"])).stdout.trim();
+    return this.me;
+  }
+
+  async postComment(pr: PullRequest, body: string): Promise<void> {
+    await gh(["pr", "comment", pr.id, "--repo", this.repo, "--body", `${body}\n\n${this.marker}`]);
+  }
+
+  async reply(pr: PullRequest, c: Comment, body: string): Promise<void> {
+    const ref = c.ref as { kind: string; id: number; inReplyTo: number | null };
+    if (ref.kind === "inline") {
+      // GitHub only allows replies to the top-level comment of a thread.
+      const root = ref.inReplyTo ?? ref.id;
+      await gh([
+        "api", "-X", "POST", `repos/${this.repo}/pulls/${pr.id}/comments/${root}/replies`,
+        "-f", `body=${body}\n\n${this.marker}`,
+      ]);
+    } else {
+      await this.postComment(pr, `@${c.user} ${body}`);
+    }
+  }
+
+  async ensureLabel(label: string): Promise<void> {
+    // Fails harmlessly if the label already exists.
+    await gh(["label", "create", label, "--repo", this.repo, "--color", "8250df",
+      "--description", "mike-pr-steward is working on this PR"], false);
+  }
+
+  async addLabel(pr: PullRequest, label: string): Promise<void> {
+    await gh(["pr", "edit", pr.id, "--repo", this.repo, "--add-label", label]);
+  }
+
+  async removeLabel(pr: PullRequest, label: string): Promise<void> {
+    await gh(["pr", "edit", pr.id, "--repo", this.repo, "--remove-label", label]);
+  }
+
+  async cloneUrl(): Promise<string> {
+    return `https://github.com/${this.repo}.git`;
+  }
+
+  async gitEnv(): Promise<Record<string, string>> {
+    // Reuse gh's login for git so no separate credential helper is needed.
+    const r = await gh(["auth", "token"], false);
+    const token = r.stdout.trim();
+    if (r.code !== 0 || !token) return {};
+    const basic = Buffer.from(`x-access-token:${token}`).toString("base64");
+    return gitHeaderEnv(`Authorization: Basic ${basic}`);
+  }
+}
+
+/** Pass an HTTP header to git via env (keeps secrets out of the process list). */
+export function gitHeaderEnv(header: string): Record<string, string> {
+  return {
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "http.extraHeader",
+    GIT_CONFIG_VALUE_0: header,
+  };
+}

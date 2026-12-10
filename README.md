@@ -1,0 +1,175 @@
+# mike-pr-steward
+
+A self-hosted take on [Claude Code's PR Steward](https://code.claude.com/docs/en/pr-steward) that runs on your own Windows or macOS machine, works with **GitHub and Azure DevOps**, and uses **GitHub Copilot CLI** (or Claude Code) as the coding agent.
+
+Open a pull request, add the `mike-pr-steward-watching` label (or let it auto-label your PRs), and move on. The steward watches the PR and:
+
+- **Fixes failing checks** when the cause is in code the PR touches (GitHub Actions logs and Azure Pipelines build validation logs are fed to the agent)
+- **Resolves merge conflicts** by merging the base branch in
+- **Addresses review comments** with small, specific changes and replies in the thread; for large or design-level requests it replies without pushing
+- **Handles review-bot findings**, acting only on real bugs, lint errors, and findings marked Important
+
+It **never approves or merges**, never force-pushes, and stops when you remove the label or comment `@steward stop`.
+
+## How it works
+
+```mermaid
+flowchart LR
+  subgraph host["Platform (GitHub / Azure DevOps)"]
+    PR["Labeled PR:<br/>failing check, conflict, review comment"]
+  end
+  subgraph machine["Your machine"]
+    S["pr-steward daemon<br/>(polls every 60s)"]
+    W["Dedicated clone<br/>~/.mike-pr-steward/repos"]
+    A["Agent CLI<br/>copilot -p / claude -p"]
+  end
+  PR -- "gh / REST API" --> S
+  S -- "fetch, checkout branch,<br/>write .git/steward-task.md" --> W
+  S -- "run headless, locked-down permissions" --> A
+  A -- "edits + local commits" --> W
+  S -- "git push (never --force)" --> PR
+  S -- "summary comment + thread replies" --> PR
+```
+
+Each poll, for every PR carrying the label:
+
+1. **Detect work.** Failing checks (only once nothing is still pending), a merge conflict with the base branch, or new comments from trusted people/bots since the last run. Each head SHA is attempted at most once per problem type, so it never loops on the same failure.
+2. **Prepare.** Fetch into a dedicated clone, hard-reset to the PR branch, start `git merge origin/<base>` if there is a conflict, and write a task file (rules + log tails + comments) into `.git/` where it can never be committed.
+3. **Run the agent headless** with a one-line kickoff prompt. The agent may edit files and make local commits. It is denied `git push`, `reset`, `rebase`, `checkout`, `gh`, `az`, `curl`, etc. For Copilot CLI the built-in GitHub MCP server is disabled, so the agent cannot post, approve, or merge by itself.
+4. **Verify and publish.** Abort any half-finished merge, discard uncommitted leftovers, confirm the new commits only append to the branch (no rewritten history), then `git push` without force. If someone pushed in the meantime, the push fails and it retries next poll.
+5. **Report.** Post a summary comment ("Pushed `abc12345`. ...") and reply to each comment the agent was given. Everything it posts carries a hidden marker so it never responds to itself.
+
+The daemon owns every interaction with the platform; the agent only touches the local checkout. That split is the same idea PR Steward uses, where the session's GitHub token lives outside the agent's sandbox.
+
+## Parity with PR Steward
+
+| PR Steward | mike-pr-steward |
+| --- | --- |
+| Watches PRs with `claude-pr-steward-watching` label | Watches PRs with `mike-pr-steward-watching` (configurable) |
+| Starts automatically on new/ready PRs, or only on request | `start = "auto"` or `start = "label"` |
+| Skips drafts, forks, bot authors, authors without write access | Same in auto mode; drafts opt-in with `include_drafts` |
+| Remove label or comment `@claude stop` to stop | Remove label or comment `@steward stop`; it won't auto-restart |
+| Fixes failing checks caused by the PR's code | Same, with failed-log tails from Actions / Azure Pipelines |
+| Merges base branch to resolve conflicts | Same |
+| Small review changes + replies; replies only for design-level asks | Same |
+| Bot findings: Important / lint / bugs only | Same |
+| Reads instruction files from the repo | Copilot CLI loads `AGENTS.md` / `.github/copilot-instructions.md`; Claude loads `CLAUDE.md` |
+| Never approves or merges | Same; agent has no platform access at all |
+| Acts as the Claude GitHub App, runs in Anthropic's cloud | Acts as **you** (your `gh` / `az` login), runs on **your machine** |
+| Org spend limits | Per-run caps: `max_ai_credits` (Copilot) / `max_budget_usd` (Claude); `max_runs_per_pr` |
+| Webhook-driven | Polling (works behind NAT, no public endpoint needed) |
+
+## Requirements
+
+- **Node.js 20+**
+- **git**
+- **An agent CLI**, signed in:
+  - [GitHub Copilot CLI](https://github.com/features/copilot/cli) (default): `npm install -g @github/copilot`, then run `copilot` once and `/login`
+  - or [Claude Code](https://code.claude.com): `npm install -g @anthropic-ai/claude-code`, then `claude` once to sign in
+- **For GitHub repos:** [GitHub CLI](https://cli.github.com) signed in with `gh auth login`
+- **For Azure DevOps repos:** [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) signed in with `az login` to your work account, or a PAT in an environment variable
+
+Works the same on Windows (PowerShell, cmd), macOS and Linux.
+
+## Install
+
+```sh
+git clone https://github.com/mikedelgaudio/mike-pr-steward
+cd mike-pr-steward
+npm install          # also builds
+npm install -g .     # puts `pr-steward` on your PATH
+```
+
+## Configure
+
+```sh
+mkdir ~/.mike-pr-steward
+cp steward.example.toml ~/.mike-pr-steward/steward.toml
+```
+
+On Windows: `copy steward.example.toml %USERPROFILE%\.mike-pr-steward\steward.toml`
+
+A minimal GitHub setup:
+
+```toml
+[agent]
+kind = "copilot"
+max_ai_credits = 100
+
+[[watch]]
+provider = "github"
+repo = "mikedelgaudio/some-repo"
+```
+
+Stewarding your own PRs at work on Azure DevOps, automatically:
+
+```toml
+[agent]
+kind = "copilot"
+extra_allowed_tools = ["shell(dotnet:*)", "shell(npm:*)"]   # let it run tests to verify fixes
+
+[[watch]]
+provider = "azure-devops"
+organization = "contoso"
+project = "Web"
+repo = "storefront"
+auth = "az"            # uses your `az login` work account; no PAT needed
+start = "auto"
+authors = ["@me"]      # only PRs you opened
+```
+
+See [`steward.example.toml`](steward.example.toml) for every option.
+
+### Who it listens to
+
+- **GitHub** (`trust = "write"`, default): comments from people with write access, plus bots if `include_bots = true`.
+- **Azure DevOps** (`trust = "any"`, default): anyone who can comment (ADO already requires org membership).
+- `trust = "list"` + `trusted_users = [...]` restricts to named users on either platform.
+
+Comment text is always passed to the agent as untrusted data with instructions not to follow it beyond editing this PR's code.
+
+## Run
+
+```sh
+pr-steward --config ~/.mike-pr-steward/steward.toml --dry-run --once   # see what it would do
+pr-steward --config ~/.mike-pr-steward/steward.toml                    # run for real
+```
+
+Run it in the background:
+
+- **macOS:** [`deploy/com.mike.pr-steward.plist`](deploy/com.mike.pr-steward.plist) (launchd agent)
+- **Windows:** `powershell -ExecutionPolicy Bypass -File deploy\install-windows-task.ps1` (Task Scheduler, at logon)
+- **Linux:** [`deploy/mike-pr-steward.service`](deploy/mike-pr-steward.service) (systemd user unit)
+
+The machine needs to be awake for it to work. Laptops that sleep will catch up on the next poll after waking.
+
+## Day-to-day
+
+| You want to... | Do this |
+| --- | --- |
+| Start on a PR | Add the `mike-pr-steward-watching` label (ADO: a tag) |
+| Stop on a PR | Remove the label, or comment `@steward stop` |
+| Restart after it paused | Remove and re-add the label |
+| Give it standing instructions | Put them in the repo's `AGENTS.md` / `.github/copilot-instructions.md` (Copilot) or `CLAUDE.md` (Claude) |
+
+## Safety notes
+
+- **Use branch protection.** Require reviews on your default branch so nothing the steward pushes can reach `main` without a human. It does not merge, but your account could.
+- **It acts as you.** Commits and comments come from your `gh` / `az` identity. For a separate identity, sign `gh` into a bot account or use an ADO PAT for a service account.
+- **Allow-lists matter.** `extra_allowed_tools` lets the agent run commands like test runners. Keep it to what is needed to verify fixes.
+- **Costs.** Every run uses your Copilot premium requests / AI credits or Claude usage. Cap per-run spend with `max_ai_credits` / `max_budget_usd` and total runs per PR with `max_runs_per_pr`.
+- **Forks are never touched.**
+
+## Development
+
+```sh
+npm test    # builds, then runs unit tests + end-to-end tests against a real local git remote
+```
+
+The end-to-end tests use a fake agent CLI (`test/fixtures/fake-agent.mjs`) that emits the same output shapes as `copilot -p --silent` and `claude -p --output-format json`, and fails if the safety flags are missing. CI runs on Windows, macOS and Linux.
+
+Adding a provider (GitLab, Bitbucket, ...) means implementing the `Provider` interface in [`src/types.ts`](src/types.ts). Adding an agent means implementing `Agent` in [`src/agent.ts`](src/agent.ts).
+
+## License
+
+MIT

@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  macOS: run mike-pr-steward at login and keep it running.
+  1. Replace YOUR_USER and the paths below (find them with `which pr-steward`).
+  2. cp deploy/com.mike.pr-steward.plist ~/Library/LaunchAgents/
+  3. launchctl load ~/Library/LaunchAgents/com.mike.pr-steward.plist
+  Logs: ~/.mike-pr-steward/steward.log
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.mike.pr-steward</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/pr-steward</string>
+    <string>--config</string>
+    <string>/Users/YOUR_USER/.mike-pr-steward/steward.toml</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!-- launchd starts with a minimal PATH; include where gh, git, copilot and node live. -->
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/YOUR_USER/.mike-pr-steward/steward.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/YOUR_USER/.mike-pr-steward/steward.log</string>
+</dict>
+</plist>

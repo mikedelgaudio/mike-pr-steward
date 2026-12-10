@@ -1,0 +1,74 @@
+/** Provider-neutral view of a pull request. */
+export interface PullRequest {
+  /** Provider-local id, e.g. "42". */
+  id: string;
+  title: string;
+  url: string;
+  headBranch: string;
+  baseBranch: string;
+  headSha: string;
+  isDraft: boolean;
+  /** PR comes from a fork; the steward never pushes to forks. */
+  isFork: boolean;
+  /** true = conflicts with base, false = clean, null = unknown / still computing. */
+  conflicting: boolean | null;
+  labels: string[];
+  /** Login (GitHub) or unique name (Azure DevOps) of the PR author. */
+  author: string;
+  /** Stable author id used for the `authors = ["@me"]` filter. */
+  authorId: string;
+  authorIsBot: boolean;
+  /** Provider-specific payload. */
+  raw: unknown;
+}
+
+export type CheckState = "pending" | "failed" | "passed";
+
+export interface Check {
+  name: string;
+  state: CheckState;
+  url: string;
+  /** Provider-specific handle for fetching logs (Actions run id, ADO build id...). */
+  logRef?: string;
+}
+
+export interface Comment {
+  /** Unique per PR and stable over time. */
+  id: string;
+  /** Short label shown to the agent, e.g. "inline", "discussion", "review". */
+  kind: string;
+  user: string;
+  isBot: boolean;
+  body: string;
+  path?: string;
+  line?: number;
+  diffHunk?: string;
+  /** Provider-specific data needed to reply. */
+  ref: unknown;
+}
+
+export interface Provider {
+  /** Stable id for state and checkout folder, e.g. "github:owner/repo". */
+  readonly id: string;
+  /** Hidden marker appended to everything the steward posts. */
+  readonly marker: string;
+
+  /** Open PRs. With onlyLabel set, providers may filter server-side. */
+  listOpen(onlyLabel?: string): Promise<PullRequest[]>;
+  checks(pr: PullRequest): Promise<Check[]>;
+  failedLogs(pr: PullRequest, failing: Check[], tailLines: number): Promise<Record<string, string>>;
+  comments(pr: PullRequest): Promise<Comment[]>;
+  isTrusted(c: Comment): Promise<boolean>;
+  authorCanWrite(pr: PullRequest): Promise<boolean>;
+  currentUserId(): Promise<string>;
+
+  postComment(pr: PullRequest, body: string): Promise<void>;
+  reply(pr: PullRequest, c: Comment, body: string): Promise<void>;
+  ensureLabel(label: string): Promise<void>;
+  addLabel(pr: PullRequest, label: string): Promise<void>;
+  removeLabel(pr: PullRequest, label: string): Promise<void>;
+
+  cloneUrl(): Promise<string>;
+  /** Extra env vars for git network operations (clone/fetch/push), e.g. auth headers. */
+  gitEnv(): Promise<Record<string, string>>;
+}

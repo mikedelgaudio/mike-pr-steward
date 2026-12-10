@@ -1,0 +1,53 @@
+# mike-pr-steward configuration. Copy to steward.toml and edit.
+
+# Where clones and state.json live. "~" works on Windows and macOS.
+workdir = "~/.mike-pr-steward"
+poll_seconds = 60
+
+# The coding agent CLI that does the actual fixing.
+[agent]
+kind = "copilot"                  # "copilot" (GitHub Copilot CLI) or "claude" (Claude Code)
+# command = ["copilot"]           # override the executable, e.g. a full path
+model = ""                        # empty = the CLI's default
+timeout_seconds = 1800
+max_ai_credits = 100              # copilot only, per run (minimum 30)
+# max_budget_usd = 5              # claude only, per run
+# Extra allow rules in the agent's own syntax so it can verify its fixes:
+#   copilot: "shell(npm:*)", "shell(pytest)", "shell(dotnet:*)"
+#   claude:  "Bash(npm test:*)", "Bash(pytest:*)"
+extra_allowed_tools = []
+
+# Defaults applied to every [[watch]] (each watch can override any of these).
+[defaults]
+label = "mike-pr-steward-watching"
+# "label": only PRs someone adds the label to.
+# "auto":  label eligible PRs automatically (non-draft, not from a fork, not a bot,
+#          author has write access), like PR Steward's "On" setting.
+start = "label"
+# With start = "auto", limit to these authors. "@me" = the signed-in account.
+authors = ["@me"]
+# A trusted comment containing this removes the label and stops the steward.
+stop_command = "@steward stop"
+include_drafts = false
+handle_existing_comments = true
+max_runs_per_pr = 6
+log_tail_lines = 300
+include_bots = true               # act on review-bot findings (bugs/lint only)
+trusted_users = []
+
+# ---------------------------------------------------------------- GitHub ---
+[[watch]]
+provider = "github"
+repo = "your-user/your-repo"
+# trust = "write"                 # whose comments to act on: "write" (default), "any", "list"
+# extra_allowed_tools = ["shell(npm:*)"]
+
+# ---------------------------------------------------------- Azure DevOps ---
+# [[watch]]
+# provider = "azure-devops"
+# organization = "contoso"        # or a full URL like "https://dev.azure.com/contoso"
+# project = "Web"
+# repo = "storefront"
+# auth = "az"                     # "az" = your `az login` work account; "pat" = token in env var
+# pat_env = "AZURE_DEVOPS_PAT"
+# trust = "any"                   # "any" (default; ADO requires org membership) or "list"
