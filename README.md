@@ -15,6 +15,48 @@ It works on **several PRs at once** (each in its own git worktree) and has a **l
 
 ![Settings page](docs/settings-page.png)
 
+## Getting started (5 minutes)
+
+You need Node.js 20+, git, the [GitHub CLI](https://cli.github.com) signed in (`gh auth login`), and one agent CLI signed in: [Copilot CLI](https://github.com/features/copilot/cli) or [Claude Code](https://code.claude.com).
+
+**1. Install**
+
+```sh
+git clone https://github.com/mikedelgaudio/mike-pr-steward
+cd mike-pr-steward
+npm install && npm install -g .
+```
+
+**2. Point it at a repo**
+
+```sh
+mkdir -p ~/.mike-pr-steward
+cat > ~/.mike-pr-steward/steward.toml <<'EOF'
+[agent]
+kind = "claude"            # or "copilot"
+
+[[watch]]
+provider = "github"
+repo = "your-user/your-repo"
+EOF
+```
+
+**3. Check it can see your PRs, without changing anything**
+
+```sh
+pr-steward -c ~/.mike-pr-steward/steward.toml --dry-run --once --verbose
+```
+
+**4. Run it**
+
+```sh
+pr-steward -c ~/.mike-pr-steward/steward.toml
+```
+
+Open http://localhost:4141 for the settings page, then add the `mike-pr-steward-watching` label to a PR (or comment `@steward start`). Within a minute it picks the PR up, and on the next failing check, merge conflict or review comment it pushes a fix and comments what it did. Remove the label or comment `@steward stop` to end it.
+
+To keep it running after you log out, see [Run](#run). For Azure DevOps and every other option, see [Configure](#configure).
+
 ## How it works
 
 ```mermaid
