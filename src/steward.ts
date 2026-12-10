@@ -85,6 +85,24 @@ async function removeWorktree(ctx: Ctx, providerId: string, prId: string): Promi
   });
 }
 
+/** Resolve steward-side instructions, re-reading files every run so edits apply immediately. */
+export function readOwnerInstructions(sources: WatchConfig["ownerInstructions"], key: string) {
+  const out: { label: string; text: string }[] = [];
+  for (const s of sources ?? []) {
+    let text = s.text ?? "";
+    if (s.file) {
+      try {
+        text = readFileSync(s.file, "utf8");
+      } catch (e) {
+        log.warn(`${key}: can't read instructions file ${s.file}: ${(e as Error).message}`);
+        continue;
+      }
+    }
+    if (text.trim()) out.push({ label: s.label, text: text.slice(0, MAX_INSTRUCTION_BYTES) });
+  }
+  return out;
+}
+
 const INSTRUCTION_FILE = /^(AGENTS\.md|CLAUDE\.md|\.github\/copilot-instructions\.md|\.github\/instructions\/[^/]+\.instructions\.md)$/;
 const MAX_INSTRUCTION_BYTES = 20_000;
 
@@ -199,13 +217,36 @@ export async function assessPr(ctx: Ctx, w: Watch, pr: PullRequest): Promise<Pla
 }
 
 /** Do the planned work in this PR's own worktree. Safe to run alongside other PRs. */
-export async function workPr(ctx: Ctx, w: Watch, pr: PullRequest, plan: Plan, agent: Agent): Promise<void> {
+/** Put a cancelled PR's worktree back exactly as the branch was: no merge, no edits, no local commits. */
+async function discardRun(dir: string, sha: string): Promise<void> {
+  if (existsSync(await gitPath(dir, "MERGE_HEAD"))) await git(["merge", "--abort"], dir, {}, false);
+  await git(["checkout", "--detach", "--force", sha], dir, {}, false);
+  await git(["reset", "--hard", sha], dir, {}, false);
+  await git(["clean", "-fd"], dir, {}, false);
+  rmSync(join(dir, TASK_FILE), { force: true });
+}
+
+export async function workPr(
+  ctx: Ctx,
+  w: Watch,
+  pr: PullRequest,
+  plan: Plan,
+  agent: Agent,
+  signal?: AbortSignal,
+): Promise<void> {
   const { provider, cfg } = w;
   const { key, failing, doChecks, doConflict, comments } = plan;
   const st = ctx.state.pr(key);
   const sha = pr.headSha;
+  const cancelled = async (dir: string) => {
+    if (!signal?.aborted) return false;
+    await discardRun(dir, sha);
+    log.info(`${key}: cancelled; changes discarded, nothing pushed. New activity on the PR will pick it up again.`);
+    return true;
+  };
 
   const dir = await prepareWorktree(ctx, provider, pr);
+  if (await cancelled(dir)) return;
   const head = (await git(["rev-parse", "HEAD"], dir)).stdout.trim();
   if (head !== sha) {
     log.info(`${key}: branch moved (${head.slice(0, 8)} != ${sha.slice(0, 8)}), retrying next poll`);
@@ -232,6 +273,7 @@ export async function workPr(ctx: Ctx, w: Watch, pr: PullRequest, plan: Plan, ag
     const logs = doChecks ? await provider.failedLogs(pr, failing, cfg.logTailLines) : {};
     const instr = await readDefaultBranchInstructions(dir, pr.baseBranch);
     const task = buildTask({
+      ownerInstructions: readOwnerInstructions(cfg.ownerInstructions, key),
       instructions: instr.files,
       defaultBranch: instr.branch,
       providerId: provider.id,
@@ -243,8 +285,10 @@ export async function workPr(ctx: Ctx, w: Watch, pr: PullRequest, plan: Plan, ag
     });
     writeFileSync(join(dir, TASK_FILE), task);
     log.info(`${key}: running ${agent.name}`);
-    result = await agent.run(dir, cfg.extraAllowedTools);
+    result = await agent.run(dir, cfg.extraAllowedTools, signal);
   }
+  // Last point to back out: once a push starts it can't be undone.
+  if (await cancelled(dir)) return;
 
   // Throw away anything the agent left half-done.
   if (existsSync(await gitPath(dir, "MERGE_HEAD"))) {
@@ -395,9 +439,9 @@ export async function tick(ctx: Ctx, watches: Watch[]): Promise<void> {
         if (typeof plan !== "object" || ctx.dryRun) continue;
 
         const agent = ctx.agent;
-        ctx.runner.submit({ key, title: pr.title, url: pr.url }, async () => {
+        ctx.runner.submit({ key, title: pr.title, url: pr.url }, async (signal) => {
           try {
-            await workPr(ctx, w, pr, plan, agent);
+            await workPr(ctx, w, pr, plan, agent, signal);
           } catch (e) {
             log.error(`${key}: ${(e as Error).stack ?? e}`);
           } finally {
@@ -420,4 +464,24 @@ export async function tick(ctx: Ctx, watches: Watch[]): Promise<void> {
     }
     ctx.state.save();
   }
+}
+
+/**
+ * "Stop watching" from the settings page: cancel any run (discarding its
+ * changes), remove the label, and leave the PR alone until it's started again.
+ */
+export async function stopWatching(ctx: Ctx, watches: Watch[], key: string, opts: { wait?: boolean } = {}): Promise<void> {
+  const w = watches.find((x) => key.startsWith(x.provider.id + "#"));
+  if (!w) throw new Error(`No watched repo for ${key}.`);
+  const prId = key.slice(w.provider.id.length + 1);
+  // Signal right away (the run checks before pushing), but don't block on its cleanup.
+  const cancelling = ctx.runner.cancel(key);
+  if (!ctx.dryRun) {
+    // Providers only need the id to remove a label.
+    await w.provider.removeLabel({ id: prId } as PullRequest, w.cfg.label);
+  }
+  ctx.state.release(key);
+  ctx.state.save();
+  log.info(`${key}: stopped watching from the settings page`);
+  if (opts.wait) await cancelling;
 }

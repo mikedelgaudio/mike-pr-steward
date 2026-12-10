@@ -141,7 +141,7 @@ test("settings page: serves the page, requires the token for writes, rejects for
   const settings = store();
   const ui = await startUi(0, {
     settings, runner: new Runner(), state: new State(join(dir, "state-ui.json")),
-    configPath: "/tmp/steward.toml", version: "test", lastPoll: () => null,
+    configPath: "/tmp/steward.toml", version: "test", lastPoll: () => null, stopWatching: async () => {},
   });
   const port = Number(new URL(ui.url).port);
   try {
@@ -182,4 +182,26 @@ test("page script has no template literals that could break the embedded string"
   const src = readFileSync(new URL("../../src/uiPage.ts", import.meta.url), "utf8");
   const body = src.slice(src.indexOf("<!DOCTYPE"), src.lastIndexOf("</html>"));
   assert.ok(!body.includes("`") && !body.includes("${"), "uiPage must not contain backticks or ${");
+});
+
+test("instructions and allowed commands from the settings page layer over the config file", () => {
+  const cfg = parseConfig(`
+instructions = "GLOBAL FROM FILE"
+[[watch]]
+provider = "github"
+repo = "me/app"
+instructions_file = "agents/app.md"
+extra_allowed_tools = ["shell(make:*)"]
+`, "/home/me/steward");
+  const s = new SettingsStore(join(dir, `settings-instr.json`), cfg);
+  s.updateGeneral({ globalInstructions: "GLOBAL FROM PAGE" });
+  s.updateRepo("github:me/app", { instructions: "REPO FROM PAGE", allowedTools: "shell(acme:*)\nshell(npm:*)" });
+  const r = s.get().repos[0];
+  assert.deepEqual(r.cfg.ownerInstructions.map((i) => i.label), [
+    "All repos", "All repos (settings page)", "This repo (agents/app.md)", "This repo (settings page)",
+  ]);
+  assert.equal(r.cfg.ownerInstructions[2].file, "/home/me/steward/agents/app.md", "relative to the config file");
+  assert.deepEqual(r.cfg.extraAllowedTools, ["shell(make:*)", "shell(acme:*)", "shell(npm:*)"]);
+  assert.throws(() => s.updateRepo("github:me/app", { allowedTools: "rm -rf /" }), /permission rule/);
+  assert.throws(() => s.updateGeneral({ globalInstructions: "x".repeat(20_001) }), /limited/);
 });

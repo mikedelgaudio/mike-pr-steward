@@ -24,7 +24,7 @@ export class ClaudeAgent implements Agent {
     return [...this.cfg.command.slice(1), "--version"];
   }
 
-  async run(cwd: string, extraAllowedTools: string[]): Promise<AgentResult | null> {
+  async run(cwd: string, extraAllowedTools: string[], signal?: AbortSignal): Promise<AgentResult | null> {
     const [bin, ...lead] = this.cfg.command;
     const args = [
       ...lead,
@@ -41,7 +41,8 @@ export class ClaudeAgent implements Agent {
     args.push("--allowedTools", ...ALLOW, ...this.cfg.extraAllowedTools, ...extraAllowedTools);
     args.push("--disallowedTools", ...DENY);
 
-    const r = await run(bin, args, { cwd, input: KICKOFF_PROMPT, check: false, timeoutMs: this.cfg.timeoutSeconds * 1000 });
+    const r = await run(bin, args, { cwd, input: KICKOFF_PROMPT, check: false, timeoutMs: this.cfg.timeoutSeconds * 1000, signal });
+    if (r.aborted) return null;
     let out: any;
     try {
       out = JSON.parse(r.stdout);

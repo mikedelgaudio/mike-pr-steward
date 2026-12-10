@@ -6,13 +6,13 @@ import { parseArgs } from "node:util";
 import type { Agent } from "./agent.js";
 import { createAgent } from "./agents/index.js";
 import { loadConfig } from "./config.js";
-import { run } from "./exec.js";
+import { killAll, run } from "./exec.js";
 import { log, setVerbose } from "./log.js";
 import { createProvider } from "./providers/index.js";
 import { Runner } from "./runner.js";
 import { SettingsStore, type Effective } from "./settings.js";
 import { State } from "./state.js";
-import { tick, type Ctx, type Watch } from "./steward.js";
+import { stopWatching, tick, type Ctx, type Watch } from "./steward.js";
 import { startUi } from "./ui.js";
 
 const HELP = `pr-steward: a self-hosted PR steward for GitHub and Azure DevOps
@@ -119,6 +119,7 @@ async function main(): Promise<void> {
     return watches;
   }
 
+  let watches: Watch[] = [];
   let lastPoll: number | null = null;
   let wake: (() => void) | null = null;
   settings.onChange(() => wake?.());
@@ -127,7 +128,10 @@ async function main(): Promise<void> {
     const port = values.port !== undefined ? Number(values.port) : base.uiPort;
     if (port > 0 || values.port !== undefined) {
       try {
-        const ui = await startUi(port, { settings, runner, state, configPath, version: version(), lastPoll: () => lastPoll });
+        const ui = await startUi(port, {
+          settings, runner, state, configPath, version: version(), lastPoll: () => lastPoll,
+          stopWatching: (key) => stopWatching(ctx, watches, key),
+        });
         log.info(`settings page: ${ui.url}`);
       } catch (e) {
         log.warn(`settings page not started: ${(e as Error).message}`);
@@ -135,10 +139,13 @@ async function main(): Promise<void> {
     }
   }
 
-  let watches = apply(eff);
+  watches = apply(eff);
   if (!eff.repos.length) log.warn("no repositories configured yet; add one in your config file or on the settings page");
   for (const r of eff.repos) log.info(`watching ${r.id} (start=${r.cfg.start}, label "${r.cfg.label}")${r.enabled ? "" : " [off]"}`);
   log.info(`agent ${ctx.agent.name}, parallel limit: ${eff.maxParallel > 0 ? eff.maxParallel : "none"}`);
+
+  // Agent processes run in their own process groups; never leave them behind.
+  process.on("exit", killAll);
 
   let stopping = false;
   const stop = () => {

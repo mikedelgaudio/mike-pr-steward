@@ -10,7 +10,7 @@ import { createAgent } from "../src/agents/index.js";
 import type { WatchConfig } from "../src/config.js";
 import { Runner } from "../src/runner.js";
 import { State } from "../src/state.js";
-import { tick, worktreeDir, type Ctx, type Watch } from "../src/steward.js";
+import { stopWatching, tick, worktreeDir, type Ctx, type Watch } from "../src/steward.js";
 import type { Check, Comment, Provider, PullRequest } from "../src/types.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -128,7 +128,7 @@ function setup(name: string, opts: SetupOpts = {}) {
   const cfg: WatchConfig = {
     provider: "github", label: LABEL, start: opts.start ?? "label", authors: [], stopCommand: "@steward stop", startCommand: "@steward start",
     includeDrafts: false, handleExistingComments: true, maxRunsPerPr: 3, logTailLines: 50,
-    trust: "any", trustedUsers: [], includeBots: true, extraAllowedTools: [],
+    trust: "any", trustedUsers: [], includeBots: true, extraAllowedTools: [], ownerInstructions: [],
   };
   const ctx: Ctx = {
     workdir, agent: createAgent(agentCfg), state: new State(join(workdir, "state.json")), dryRun: false,
@@ -330,4 +330,106 @@ test("removes a PR's worktree once it's no longer watched", async () => {
   provider.pr1.labels = [];
   await poll();
   assert.ok(!existsSync(wt), "worktree should be cleaned up");
+});
+
+// ---------------------------------------------------------------------------
+// cancelling and stopping
+// ---------------------------------------------------------------------------
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+async function waitFor(cond: () => boolean, ms = 15000) {
+  const end = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() > end) throw new Error("timed out waiting");
+    await sleep(50);
+  }
+}
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+test("cancelling a run kills the agent, throws away its commits, and pushes nothing", async () => {
+  const { origin, provider, ctx, watches, poll } = setup("cancel");
+  provider.pr1.comments = [review("inline:1")];
+  const before = head(origin);
+  const wt = worktreeDir(ctx.workdir, provider.id, "1");
+  const pidFile = join(root, "cancel.pid");
+  process.env.FAKE_AGENT_SLEEP_AFTER_COMMIT_MS = "30000";
+  process.env.FAKE_AGENT_PID_FILE = pidFile;
+  try {
+    await tick(ctx, watches);
+    await waitFor(() => existsSync(pidFile));
+    await waitFor(() => sh(wt, "log", "-1", "--format=%s") === "steward: address review"); // agent committed locally
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    const t0 = Date.now();
+    assert.equal(await ctx.runner.cancel("fake:repo#1"), "cancelled");
+    assert.ok(Date.now() - t0 < 8000, "cancel should not wait for the agent to finish");
+    await waitFor(() => !alive(pid), 5000);
+  } finally {
+    delete process.env.FAKE_AGENT_SLEEP_AFTER_COMMIT_MS;
+    delete process.env.FAKE_AGENT_PID_FILE;
+  }
+  assert.equal(head(origin), before, "nothing pushed");
+  assert.equal(provider.posted.length + provider.replies.length, 0, "nothing posted");
+  assert.equal(sh(wt, "rev-parse", "HEAD"), before, "local commit discarded");
+  assert.equal(sh(wt, "status", "--porcelain"), "", "worktree clean");
+  assert.ok(!existsSync(join(wt, ".steward-task.md")));
+
+  await poll();
+  assert.equal(head(origin), before, "the cancelled work is not redone straight away");
+
+  provider.pr1.comments.push(review("inline:5", "alice", "one more thing"));
+  await poll();
+  assert.notEqual(head(origin), before, "new activity picks the PR up again");
+});
+
+test("stop watching cancels the run, removes the label, and leaves the PR alone", async () => {
+  const { origin, provider, ctx, watches, poll } = setup("stopwatch");
+  provider.pr1.comments = [review("inline:1")];
+  const before = head(origin);
+  process.env.FAKE_AGENT_SLEEP_MS = "30000";
+  try {
+    await tick(ctx, watches);
+    assert.ok(ctx.runner.isBusy("fake:repo#1"));
+    await stopWatching(ctx, watches, "fake:repo#1", { wait: true });
+  } finally {
+    delete process.env.FAKE_AGENT_SLEEP_MS;
+  }
+  assert.deepEqual(provider.pr1.labels, []);
+  assert.ok(!ctx.runner.isBusy("fake:repo#1"));
+  provider.pr1.comments.push(review("inline:2"));
+  await poll();
+  assert.equal(head(origin), before);
+  assert.equal(provider.posted.length, 0);
+});
+
+test("steward-side instructions and allowed commands reach the agent, ahead of the repo's AGENTS.md", async () => {
+  const { provider, ctx, watches, poll } = setup("owner");
+  const instrFile = join(root, "storefront.md");
+  writeFileSync(instrFile, "Run everything through 'acme dev exec -- <cmd>'.\n");
+  watches[0].cfg.ownerInstructions = [
+    { label: "All repos", text: "GLOBAL: keep commits small." },
+    { label: "This repo (storefront.md)", file: instrFile },
+  ];
+  watches[0].cfg.extraAllowedTools = ["shell(acme:*)"];
+  const argsFile = join(root, "owner-args.json");
+  process.env.FAKE_AGENT_ARGS_FILE = argsFile;
+  provider.pr1.comments = [review("inline:1")];
+  try {
+    await poll();
+  } finally {
+    delete process.env.FAKE_AGENT_ARGS_FILE;
+  }
+  const task = readFileSync(join(worktreeDir(ctx.workdir, provider.id, "1"), ".steward-task.md"), "utf8");
+  const owner = task.indexOf("Instructions from the steward's owner");
+  assert.ok(owner > 0);
+  assert.ok(task.indexOf("GLOBAL: keep commits small.") > owner);
+  assert.ok(task.indexOf("acme dev exec") > owner);
+  assert.ok(task.indexOf("MAIN BRANCH RULES") > task.indexOf("acme dev exec"), "owner instructions come before the repo's");
+  assert.ok(JSON.parse(readFileSync(argsFile, "utf8")).includes("--allow-tool=shell(acme:*)"));
 });

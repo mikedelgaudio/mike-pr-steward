@@ -15,6 +15,8 @@ export interface UiDeps {
   version: string;
   /** Last time a poll finished (ms), for the status line. */
   lastPoll: () => number | null;
+  /** Cancel any run on this PR, remove its label, and stop watching it. */
+  stopWatching: (key: string) => Promise<void>;
 }
 
 /**
@@ -60,6 +62,15 @@ export function startUi(port: number, deps: UiDeps): Promise<{ server: Server; u
             case "/api/repos/remove":
               s.removeRepo(String(body.id));
               break;
+            case "/api/jobs/cancel": {
+              const key = String(body.key);
+              if (!deps.runner.isBusy(key)) throw new Error("That run already finished.");
+              void deps.runner.cancel(key); // returns at once; the job shows "Cancelling" until it has cleaned up
+              break;
+            }
+            case "/api/prs/stop":
+              await deps.stopWatching(String(body.key));
+              break;
             default:
               return send(res, 404, { error: "Not found" });
           }
@@ -91,6 +102,7 @@ function snapshot(d: UiDeps) {
     configPath: d.configPath,
     lastPoll: d.lastPoll(),
     paused: eff.paused,
+    globalInstructions: eff.globalInstructions,
     pollSeconds: eff.pollSeconds,
     maxParallel: eff.maxParallel,
     agent: {
@@ -107,6 +119,13 @@ function snapshot(d: UiDeps) {
       start: r.cfg.start,
       onlyMine: r.cfg.authors.includes("@me"),
       label: r.cfg.label,
+      instructions: d.settings.data.repos?.[r.id]?.instructions ?? "",
+      allowedTools: d.settings.data.repos?.[r.id]?.allowedTools ?? [],
+      /** Instructions and allowed commands that come from the config file (read-only here). */
+      fromConfig: {
+        instructions: r.cfg.ownerInstructions.filter((i) => i.label.startsWith("This repo") && !i.label.includes("settings page")).map((i) => i.label),
+        allowedTools: r.cfg.extraAllowedTools.filter((t) => !(d.settings.data.repos?.[r.id]?.allowedTools ?? []).includes(t)),
+      },
     })),
     jobs,
     prs: d.state.summary(),

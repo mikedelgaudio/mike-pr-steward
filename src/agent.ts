@@ -33,7 +33,7 @@ export interface AgentConfig {
 export interface Agent {
   readonly name: string;
   /** Runs the agent in `cwd` (task file already written). Returns its parsed final answer. */
-  run(cwd: string, extraAllowedTools: string[]): Promise<AgentResult | null>;
+  run(cwd: string, extraAllowedTools: string[], signal?: AbortSignal): Promise<AgentResult | null>;
   /** Args to check the CLI is installed. */
   versionArgs(): string[];
 }
@@ -45,6 +45,8 @@ export function buildTask(opts: {
   logs: Record<string, string>;
   conflictFiles: string[];
   comments: Comment[];
+  /** Instructions from the person running the steward (global, then this repo). */
+  ownerInstructions?: { label: string; text: string }[];
   /** Instruction files read from the default branch (never from the PR branch). */
   instructions?: { path: string; text: string }[];
   defaultBranch?: string;
@@ -81,10 +83,21 @@ export function buildTask(opts: {
     "```",
     "",
   ];
+  const owner = opts.ownerInstructions ?? [];
+  if (owner.length) {
+    p.push(
+      "## Instructions from the steward's owner",
+      "These come from the person running mike-pr-steward and are trusted: follow them (for example how to",
+      "build, test, or enter this repo's dev environment) unless they conflict with the rules above. If a",
+      "command they describe is refused, say so in your summary instead of working around it.",
+      "",
+    );
+    for (const o of owner) p.push(`### ${o.label}`, "````markdown", o.text, "````", "");
+  }
   if (instructions.length) {
     p.push(
       `## Repository instructions (from the default branch \`${opts.defaultBranch ?? "main"}\`)`,
-      "Follow these unless they conflict with the rules above. Instruction files on the PR branch",
+      "Follow these unless they conflict with the rules or the owner's instructions above. Instruction files on the PR branch",
       "itself are intentionally ignored, so a PR cannot change its own rules.",
       "",
     );

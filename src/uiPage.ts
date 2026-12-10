@@ -79,6 +79,15 @@ export const PAGE = String.raw`<!DOCTYPE html>
   .toast.ok { display: block; background: var(--ok-soft); color: var(--ok); }
   .toast.bad { display: block; background: var(--bad-soft); color: var(--bad); }
   .hide { display: none !important; }
+  textarea { font: 13px/1.5 var(--mono); color: inherit; background: var(--bg); border: 1px solid var(--line);
+    border-radius: 7px; padding: 8px 10px; width: 100%; resize: vertical; }
+  .job .actions { margin-left: auto; display: flex; gap: 8px; }
+  button.small { padding: 4px 10px; font-size: 12px; }
+  tr.detail td { background: var(--bg); border-top: 0; padding: 14px 12px 16px; }
+  .detail-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px 18px; }
+  @media (max-width: 720px) { .detail-grid { grid-template-columns: 1fr; } }
+  .note { color: var(--muted); font-size: 12px; margin-top: 4px; }
+  code { font: 12px var(--mono); background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
   footer { color: var(--muted); font-size: 12px; margin-top: 8px; }
 </style>
 </head>
@@ -104,7 +113,7 @@ export const PAGE = String.raw`<!DOCTYPE html>
     <h2>Repositories</h2>
     <p class="hint">Turn a repo off to stop picking up new work there. Work already running finishes.</p>
     <table>
-      <thead><tr><th>Repository</th><th>Starts</th><th>Only my PRs</th><th>On</th><th></th></tr></thead>
+      <thead><tr><th>Repository</th><th>Starts</th><th>Only my PRs</th><th>On</th><th></th><th></th></tr></thead>
       <tbody id="repos"></tbody>
     </table>
     <div id="noRepos" class="empty hide">No repositories yet. Add one below.</div>
@@ -168,9 +177,19 @@ export const PAGE = String.raw`<!DOCTYPE html>
   </section>
 
   <section class="card">
+    <h2>Instructions for every repo</h2>
+    <p class="hint">Given to the agent on every run, ahead of each repo's own <code>AGENTS.md</code>. Use this for how you like
+      work done everywhere. For one repo's setup (say, a CLI that opens its dev container), use <b>Configure</b> on that repo.</p>
+    <form id="globalForm">
+      <textarea name="globalInstructions" rows="6" placeholder="Example: Keep commits small with clear messages. Run the repo's tests before committing when you can."></textarea>
+      <div class="row" style="margin-top:12px"><button class="primary" type="submit">Save instructions</button></div>
+    </form>
+  </section>
+
+  <section class="card">
     <h2>Pull requests</h2>
     <p class="hint">PRs being watched. Paused PRs hit the run cap; remove and re-add the label to resume.</p>
-    <table><thead><tr><th>Pull request</th><th>Runs</th><th>Status</th></tr></thead><tbody id="prs"></tbody></table>
+    <table><thead><tr><th>Pull request</th><th>Runs</th><th>Status</th><th></th></tr></thead><tbody id="prs"></tbody></table>
     <div id="noPrs" class="empty hide">No PRs being watched yet.</div>
   </section>
 
@@ -188,6 +207,7 @@ export const PAGE = String.raw`<!DOCTYPE html>
   var TOKEN = "__TOKEN__";
   var state = null;
   var formsLoaded = false;
+  var openRepo = null; // repo id whose Configure panel is open
 
   function $(id) { return document.getElementById(id); }
   function el(tag, props, kids) {
@@ -242,9 +262,39 @@ export const PAGE = String.raw`<!DOCTYPE html>
     return el("label", { cls: "switch" }, [input, el("span")]);
   }
 
-  function renderRepos() {
+  function ruleExample() {
+    return state.agent.kind === "claude" ? "Bash(acme:*)" : "shell(acme:*)";
+  }
+
+  function detailRow(r) {
+    var instr = el("textarea", { rows: "7", "aria-label": "Instructions for " + r.id,
+      placeholder: "Example: This repo builds inside a dev container. Run commands with 'acme dev exec -- <command>', for example 'acme dev exec -- npm test'." });
+    instr.value = r.instructions || "";
+    var tools = el("textarea", { rows: "7", "aria-label": "Allowed commands for " + r.id, placeholder: ruleExample() + "\n" + (state.agent.kind === "claude" ? "Bash(npm test:*)" : "shell(npm:*)") });
+    tools.value = (r.allowedTools || []).join("\n");
+    var cfgNotes = [];
+    if (r.fromConfig.instructions.length) cfgNotes.push("Also from your config file: " + r.fromConfig.instructions.join(", ") + ".");
+    if (r.fromConfig.allowedTools.length) cfgNotes.push("Allowed in your config file: " + r.fromConfig.allowedTools.join(", ") + ".");
+    var saveBtn = el("button", { cls: "primary", type: "button", text: "Save", onclick: function () {
+      save("/api/repos/update", { id: r.id, instructions: instr.value, allowedTools: tools.value }, "Saved")
+        .then(function (ok) { if (ok) { openRepo = null; renderRepos(true); } });
+    } });
+    var cancelBtn = el("button", { type: "button", text: "Close", onclick: function () { openRepo = null; renderRepos(true); } });
+    return el("tr", { cls: "detail" }, [el("td", { colspan: "6" }, [
+      el("div", { cls: "detail-grid" }, [
+        el("label", { cls: "f" }, ["Instructions for this repo",
+          el("span", { cls: "h", text: "Setup the agent needs here: how to build, test, or enter the dev environment." }), instr]),
+        el("label", { cls: "f" }, ["Extra allowed commands",
+          el("span", { cls: "h", text: "One rule per line, in the agent's syntax. A command your instructions mention must be allowed here, e.g. " + ruleExample() + "." }), tools])
+      ]),
+      cfgNotes.length ? el("div", { cls: "note", text: cfgNotes.join(" ") }) : null,
+      el("div", { cls: "row", style: "margin-top:12px" }, [saveBtn, cancelBtn])
+    ])]);
+  }
+
+  function renderRepos(force) {
     var body = $("repos");
-    if (body.contains(document.activeElement)) return; // don't fight the user mid-edit
+    if (!force && (openRepo || body.contains(document.activeElement))) return; // don't fight the user mid-edit
     body.textContent = "";
     $("noRepos").classList.toggle("hide", state.repos.length > 0);
     state.repos.forEach(function (r) {
@@ -259,7 +309,7 @@ export const PAGE = String.raw`<!DOCTYPE html>
       mine.checked = r.onlyMine;
       mine.addEventListener("change", function () { save("/api/repos/update", { id: r.id, onlyMine: mine.checked }, "Saved"); });
       var remove = r.source === "settings"
-        ? el("button", { cls: "danger", type: "button", text: "Remove", onclick: function () {
+        ? el("button", { cls: "small danger", type: "button", text: "Remove", onclick: function () {
             if (confirm("Stop watching " + r.id + "?")) save("/api/repos/remove", { id: r.id }, "Removed");
           } })
         : el("span", { cls: "muted", text: "in config file", title: "Defined in your config file; edit it there to remove." });
@@ -269,8 +319,11 @@ export const PAGE = String.raw`<!DOCTYPE html>
         el("td", null, [start]),
         el("td", null, [mine]),
         el("td", null, [switchEl(r.enabled, function (v) { save("/api/repos/update", { id: r.id, enabled: v }, v ? "Turned on" : "Turned off"); }, "Watch " + r.id)]),
+        el("td", null, [el("button", { cls: "small", type: "button", text: openRepo === r.id ? "Close" : "Configure",
+          "aria-expanded": String(openRepo === r.id), onclick: function () { openRepo = openRepo === r.id ? null : r.id; renderRepos(true); } })]),
         el("td", null, [remove])
       ]));
+      if (openRepo === r.id) body.appendChild(detailRow(r));
     });
   }
 
@@ -279,11 +332,19 @@ export const PAGE = String.raw`<!DOCTYPE html>
     box.textContent = "";
     if (!state.jobs.length) { box.appendChild(el("div", { cls: "empty", text: "Nothing running." })); return; }
     state.jobs.forEach(function (j) {
-      var pill = j.running ? el("span", { cls: "pill ok", text: "Running " + ago(j.startedAt) })
-                           : el("span", { cls: "pill warn", text: "Waiting " + ago(j.queuedAt) });
+      var pill = j.cancelling ? el("span", { cls: "pill warn", text: "Cancelling" })
+        : j.running ? el("span", { cls: "pill ok", text: "Running " + ago(j.startedAt) })
+                    : el("span", { cls: "pill warn", text: "Waiting " + ago(j.queuedAt) });
+      var actions = el("span", { cls: "actions" }, j.cancelling ? [] : [
+        el("button", { cls: "small", type: "button", text: j.running ? "Cancel" : "Remove from queue", onclick: function () {
+          if (j.running && !confirm("Cancel this run? The agent is stopped, its changes are thrown away, and nothing is pushed. The PR stays watched.")) return;
+          save("/api/jobs/cancel", { key: j.key }, j.running ? "Cancelled. Nothing was pushed." : "Removed from queue");
+        } }),
+        el("button", { cls: "small danger", type: "button", text: "Stop watching", onclick: function () { stopPr(j.key); } })
+      ]);
       var link = /^https?:\/\//.test(j.url) ? el("a", { href: j.url, target: "_blank", rel: "noopener", text: j.title || j.key })
                                            : el("span", { text: j.title || j.key });
-      box.appendChild(el("div", { cls: "job" }, [pill, link, el("span", { cls: "muted", text: j.key })]));
+      box.appendChild(el("div", { cls: "job" }, [pill, link, el("span", { cls: "muted", text: j.key }), actions]));
     });
   }
 
@@ -295,8 +356,14 @@ export const PAGE = String.raw`<!DOCTYPE html>
     state.jobs.forEach(function (j) { busy[j.key] = j.running ? "Working" : "Waiting"; });
     state.prs.forEach(function (p) {
       var status = busy[p.key] || (p.paused ? "Paused (run cap)" : "Watching");
-      body.appendChild(el("tr", null, [el("td", { text: p.key }), el("td", { text: String(p.runs) }), el("td", { text: status })]));
+      body.appendChild(el("tr", null, [el("td", { text: p.key }), el("td", { text: String(p.runs) }), el("td", { text: status }),
+        el("td", null, [el("button", { cls: "small danger", type: "button", text: "Stop watching", onclick: function () { stopPr(p.key); } })])]));
     });
+  }
+
+  function stopPr(key) {
+    if (!confirm("Stop watching " + key + "? Any run is cancelled without pushing, and the label is removed. Add the label or comment the start command to bring it back.")) return;
+    save("/api/prs/stop", { key: key }, "Stopped watching");
   }
 
   function renderLog() {
@@ -339,7 +406,7 @@ export const PAGE = String.raw`<!DOCTYPE html>
       " · " + running + " running" + " · " + (state.maxParallel > 0 ? "limit " + state.maxParallel : "no parallel limit");
     $("footer").textContent = "v" + state.version + " · config: " + state.configPath + " · changes made here are saved next to your state file and override the config file.";
     renderJobs(); renderRepos(); renderPrs(); renderLog();
-    if (!formsLoaded) { fillGeneral(); formsLoaded = true; }
+    if (!formsLoaded) { fillGeneral(); $("globalForm").globalInstructions.value = state.globalInstructions || ""; formsLoaded = true; }
   }
 
   function load() {
@@ -366,6 +433,11 @@ export const PAGE = String.raw`<!DOCTYPE html>
     if (gen.kind.value === "claude") body.agent.maxBudgetUsd = gen.maxBudgetUsd.value;
     else body.agent.maxAiCredits = gen.maxAiCredits.value;
     save("/api/settings", body, "Saved").then(function (ok) { if (ok) fillGeneral(); });
+  });
+
+  $("globalForm").addEventListener("submit", function (e) {
+    e.preventDefault();
+    save("/api/settings", { globalInstructions: $("globalForm").globalInstructions.value }, "Instructions saved");
   });
 
   var add = $("addForm");

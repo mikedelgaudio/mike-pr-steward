@@ -55,11 +55,12 @@ The daemon owns every interaction with the platform; the agent only touches the 
 | Starts automatically when a PR is opened, reopened, or marked ready; PRs that were already open start at their next push | Same with `start = "auto"`: on its first run it records the open PRs and leaves them alone until they get a new push |
 | Can start only when asked | `start = "label"`: add the label, or comment `@steward start` |
 | Skips drafts, forks, bot authors, authors without write access | Same in auto mode; drafts opt-in with `include_drafts` |
-| Remove label or comment `@claude stop` to stop | Remove label or comment `@steward stop`; it won't auto-restart |
+| Remove label or comment `@claude stop` to stop | Remove label or comment `@steward stop`; it won't auto-restart. Also **Cancel** a single run or **Stop watching** from the settings page; a cancelled run is killed and its changes discarded |
 | Fixes failing checks caused by the PR's code | Same, with failed-log tails from Actions / Azure Pipelines |
 | Merges base branch to resolve conflicts | Same |
 | Small review changes + replies; replies only for design-level asks | Same |
 | Bot findings: Important / lint / bugs only | Same |
+| (no equivalent) | Your own instructions and allowed commands, for every repo or per repo, kept on the steward's side |
 | Reads instruction files from the default branch | Same: `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md` and `.github/instructions/*.instructions.md` are read from the default branch and put in the task. The agent's own loading is off (`--no-custom-instructions` / `--safe-mode`), so a PR can't change its own rules or add hooks |
 | Never approves or merges | Same; agent has no platform access at all |
 | Acts as the Claude GitHub App, runs in Anthropic's cloud | Acts as **you** (your `gh` / `az` login), runs on **your machine** |
@@ -157,13 +158,35 @@ The machine needs to be awake for it to work. Laptops that sleep will catch up o
 While the steward runs, open **http://localhost:4141**. From there you can:
 
 - see which PRs are being worked on right now, which are waiting, and recent activity
+- **cancel** a run: the agent and everything it started are stopped, its edits and local commits are thrown away, and nothing is pushed. The PR stays watched and new activity (a push, a comment, a failing check) picks it up again
+- **stop watching** a PR: cancels any run, removes the label, and leaves it alone until it's labeled or started again
 - pause and resume everything
 - turn each repo on or off, choose how it starts (when labeled or asked, or automatically), and limit it to your own PRs
 - add or remove repos (GitHub or Azure DevOps) without editing files
 - switch between Copilot CLI and Claude Code, pick a model, and set a per-run cost cap
 - set how many PRs are worked on at the same time (no limit by default)
+- write **instructions** for every repo, and for each repo (**Configure**) its own instructions and extra allowed commands
 
 Changes take effect right away, without a restart. They're saved in `~/.mike-pr-steward/settings.json` and layered over your config file, which is never rewritten. The page only listens on 127.0.0.1, refuses requests addressed to other hostnames, and needs a per-session token for every change.
+
+## Your own instructions for the agent
+
+Some repos need setup the agent can't guess, like a bespoke CLI that runs everything inside the repo's dev container. You can tell the steward about it without touching that repo:
+
+- **For every repo:** "Instructions for every repo" on the settings page, or `instructions` / `instructions_file` at the top of your config.
+- **For one repo:** **Configure** on that repo, or `instructions` / `instructions_file` in its `[[watch]]`.
+
+```toml
+[[watch]]
+provider = "azure-devops"
+organization = "contoso"
+project = "Web"
+repo = "storefront"
+instructions_file = "agents/storefront.md"   # e.g. "Run every command with 'acme dev exec -- <cmd>'"
+extra_allowed_tools = ["shell(acme:*)"]       # the agent may only run commands you allow
+```
+
+These go to the agent as instructions from you, ahead of the repo's own `AGENTS.md` (which is read from the default branch). Files are re-read on every run, so edits apply right away. Any command the instructions mention also needs an allow rule in the agent's syntax: `shell(acme:*)` for Copilot CLI, `Bash(acme:*)` for Claude Code.
 
 ## Day-to-day
 
@@ -172,6 +195,8 @@ Changes take effect right away, without a restart. They're saved in `~/.mike-pr-
 | Start on a PR | Add the `mike-pr-steward-watching` label (ADO: a tag), or comment `@steward start` |
 | Stop on a PR | Remove the label, or comment `@steward stop` |
 | Restart after it paused | Remove and re-add the label |
+| Cancel a run in progress | Settings page, **Working now**, **Cancel** (nothing is pushed) |
+| Stop on a PR from the steward's side | Settings page, **Stop watching** |
 | Pause everything | Settings page, **Pause all** |
 | Limit how many run at once | Settings page, **PRs worked on at the same time** |
 | Give it standing instructions | Put them in `AGENTS.md`, `CLAUDE.md` or `.github/copilot-instructions.md` on the default branch |

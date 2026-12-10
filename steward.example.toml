@@ -8,6 +8,12 @@ max_parallel = 0
 # Local settings page at http://localhost:4141 (127.0.0.1 only). 0 turns it off.
 ui_port = 4141
 
+# Instructions for the agent on every repo, from you (they rank above each repo's own
+# AGENTS.md). Inline text and/or a file; files are re-read every run, and relative
+# paths are relative to this config file. You can also edit these on the settings page.
+# instructions = "Keep commits small with clear messages."
+# instructions_file = "agents/all-repos.md"
+
 # The coding agent CLI that does the actual fixing.
 [agent]
 kind = "copilot"                  # "copilot" (GitHub Copilot CLI) or "claude" (Claude Code)
@@ -51,6 +57,12 @@ provider = "github"
 repo = "your-user/your-repo"
 # trust = "write"                 # whose comments to act on: "write" (default), "any", "list"
 # extra_allowed_tools = ["shell(npm:*)"]
+#
+# Repo-specific setup, e.g. a bespoke CLI that runs things in the repo's dev container.
+# Commands your instructions mention must also be allowed in extra_allowed_tools.
+# instructions_file = "agents/storefront.md"
+# instructions = "Run every command through 'acme dev exec -- <cmd>'."
+# extra_allowed_tools = ["shell(acme:*)"]
 
 # ---------------------------------------------------------- Azure DevOps ---
 # [[watch]]

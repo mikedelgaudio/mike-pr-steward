@@ -6,11 +6,21 @@ export interface JobInfo {
   url: string;
   queuedAt: number;
   startedAt?: number;
+  /** Cancel was requested and the job is cleaning up. */
+  cancelling?: boolean;
+}
+
+type JobFn = (signal: AbortSignal) => Promise<void>;
+
+interface Entry {
+  info: JobInfo;
+  fn: JobFn;
+  controller: AbortController;
 }
 
 export class Runner {
-  private running = new Map<string, JobInfo>();
-  private queue: { info: JobInfo; fn: () => Promise<void> }[] = [];
+  private running = new Map<string, Entry>();
+  private queue: Entry[] = [];
   private idleWaiters: (() => void)[] = [];
   private locks = new Map<string, Promise<void>>();
 
@@ -22,30 +32,63 @@ export class Runner {
   }
 
   jobs(): JobInfo[] {
-    return [...this.running.values(), ...this.queue.map((q) => q.info)];
+    return [...this.running.values(), ...this.queue].map((e) => ({ ...e.info }));
   }
 
   /** Queue a job unless that PR is already running or queued. Returns false if skipped. */
-  submit(info: Omit<JobInfo, "queuedAt">, fn: () => Promise<void>): boolean {
+  submit(info: Omit<JobInfo, "queuedAt">, fn: JobFn): boolean {
     if (this.isBusy(info.key)) return false;
-    this.queue.push({ info: { ...info, queuedAt: Date.now() }, fn });
+    this.queue.push({ info: { ...info, queuedAt: Date.now() }, fn, controller: new AbortController() });
     this.pump();
     return true;
   }
 
+  /**
+   * Cancel a PR's job. A queued job is dropped; a running one is signalled and
+   * cleans up after itself. Resolves when the job is gone.
+   */
+  async cancel(key: string): Promise<"dropped" | "cancelled" | "none"> {
+    const qi = this.queue.findIndex((q) => q.info.key === key);
+    if (qi >= 0) {
+      this.queue.splice(qi, 1);
+      this.maybeIdle();
+      return "dropped";
+    }
+    const e = this.running.get(key);
+    if (!e) return "none";
+    e.info.cancelling = true;
+    const gone = new Promise<void>((r) => this.waitFor(key, r));
+    e.controller.abort();
+    await gone;
+    return "cancelled";
+  }
+
+  private finishWaiters = new Map<string, (() => void)[]>();
+  private waitFor(key: string, r: () => void) {
+    const list = this.finishWaiters.get(key) ?? [];
+    list.push(r);
+    this.finishWaiters.set(key, list);
+  }
+
   private pump(): void {
     while (this.queue.length && (this.maxParallel <= 0 || this.running.size < this.maxParallel)) {
-      const { info, fn } = this.queue.shift()!;
-      info.startedAt = Date.now();
-      this.running.set(info.key, info);
-      fn()
+      const e = this.queue.shift()!;
+      e.info.startedAt = Date.now();
+      this.running.set(e.info.key, e);
+      e.fn(e.controller.signal)
         .catch(() => {})
         .finally(() => {
-          this.running.delete(info.key);
+          this.running.delete(e.info.key);
+          this.finishWaiters.get(e.info.key)?.splice(0).forEach((r) => r());
+          this.finishWaiters.delete(e.info.key);
           this.pump();
-          if (!this.running.size && !this.queue.length) this.idleWaiters.splice(0).forEach((r) => r());
+          this.maybeIdle();
         });
     }
+  }
+
+  private maybeIdle() {
+    if (!this.running.size && !this.queue.length) this.idleWaiters.splice(0).forEach((r) => r());
   }
 
   /** Resolves when nothing is running or queued. */

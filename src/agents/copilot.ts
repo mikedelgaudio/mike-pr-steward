@@ -24,7 +24,7 @@ export class CopilotAgent implements Agent {
     return [...this.cfg.command.slice(1), "--version"];
   }
 
-  async run(cwd: string, extraAllowedTools: string[]): Promise<AgentResult | null> {
+  async run(cwd: string, extraAllowedTools: string[], signal?: AbortSignal): Promise<AgentResult | null> {
     const [bin, ...lead] = this.cfg.command;
     const args = [
       ...lead,
@@ -43,7 +43,8 @@ export class CopilotAgent implements Agent {
     for (const t of [...ALLOW, ...this.cfg.extraAllowedTools, ...extraAllowedTools]) args.push(`--allow-tool=${t}`);
     for (const t of DENY) args.push(`--deny-tool=${t}`);
 
-    const r = await run(bin, args, { cwd, check: false, timeoutMs: this.cfg.timeoutSeconds * 1000 });
+    const r = await run(bin, args, { cwd, check: false, timeoutMs: this.cfg.timeoutSeconds * 1000, signal });
+    if (r.aborted) return null;
     if (r.code !== 0 && !r.stdout.trim()) {
       log.error(`copilot exited ${r.code}: ${r.stderr.slice(-2000)}`);
       return null;

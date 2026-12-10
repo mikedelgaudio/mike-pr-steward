@@ -24,6 +24,8 @@ for (const r of required) {
 }
 
 const task = readFileSync(".steward-task.md", "utf8");
+if (process.env.FAKE_AGENT_PID_FILE) writeFileSync(process.env.FAKE_AGENT_PID_FILE, String(process.pid));
+if (process.env.FAKE_AGENT_ARGS_FILE) writeFileSync(process.env.FAKE_AGENT_ARGS_FILE, JSON.stringify(args));
 if (process.env.FAKE_AGENT_SLEEP_MS) await new Promise((r) => setTimeout(r, Number(process.env.FAKE_AGENT_SLEEP_MS)));
 const commentId = /\[id=([^\s\]]+)/.exec(task)?.[1];
 
@@ -37,6 +39,11 @@ if (conflicts.length) {
   appendFileSync("app.txt", "fixed by steward\n");
   execFileSync("git", ["add", "app.txt"]);
   execFileSync("git", ["commit", "-m", "steward: address review"]);
+}
+
+// Simulate an agent that has already committed locally when it gets cancelled.
+if (process.env.FAKE_AGENT_SLEEP_AFTER_COMMIT_MS) {
+  await new Promise((r) => setTimeout(r, Number(process.env.FAKE_AGENT_SLEEP_AFTER_COMMIT_MS)));
 }
 
 const body = {

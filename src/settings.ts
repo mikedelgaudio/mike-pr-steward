@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import type { AgentConfig } from "./agent.js";
-import { buildWatch, type Config, type WatchConfig } from "./config.js";
+import { buildWatch, type Config, type InstructionSource, type WatchConfig } from "./config.js";
 import { createProvider } from "./providers/index.js";
 
 /**
@@ -17,11 +17,25 @@ export interface Overlay {
     maxAiCredits?: number | null;
     maxBudgetUsd?: number | null;
   };
+  /** Instructions for every repo, written on the settings page. */
+  globalInstructions?: string;
   /** Per-repo overrides keyed by repo id ("github:owner/repo", "ado:..."). */
-  repos?: Record<string, { enabled?: boolean; start?: "auto" | "label"; onlyMine?: boolean }>;
+  repos?: Record<string, RepoOverride>;
   /** Repos added from the settings page, as raw tables (same keys as [[watch]] in TOML). */
   added?: Record<string, any>[];
 }
+
+export interface RepoOverride {
+  enabled?: boolean;
+  start?: "auto" | "label";
+  onlyMine?: boolean;
+  /** Extra instructions for this repo, written on the settings page. */
+  instructions?: string;
+  /** Extra allowed commands for this repo, in the agent's rule syntax. */
+  allowedTools?: string[];
+}
+
+const MAX_INSTRUCTIONS = 20_000;
 
 export interface EffectiveRepo {
   id: string;
@@ -36,6 +50,7 @@ export interface Effective {
   maxParallel: number;
   agent: AgentConfig;
   repos: EffectiveRepo[];
+  globalInstructions: string;
 }
 
 export const repoId = (w: WatchConfig): string => createProvider(w).id;
@@ -57,6 +72,9 @@ export function effective(base: Config, ov: Overlay): Effective {
     ...base.watch.map((cfg) => ({ cfg, source: "config" as const })),
     ...(ov.added ?? []).map((raw, i) => ({ cfg: buildWatch(raw, base.defaults, `added[${i}]`), source: "settings" as const })),
   ];
+  const global: InstructionSource[] = [...base.globalInstructions];
+  if (ov.globalInstructions?.trim()) global.push({ label: "All repos (settings page)", text: ov.globalInstructions });
+
   const seen = new Set<string>();
   const repos: EffectiveRepo[] = [];
   for (const { cfg, source } of all) {
@@ -64,10 +82,14 @@ export function effective(base: Config, ov: Overlay): Effective {
     if (seen.has(id)) continue;
     seen.add(id);
     const o = ov.repos?.[id] ?? {};
+    const repoInstr = [...cfg.ownerInstructions];
+    if (o.instructions?.trim()) repoInstr.push({ label: "This repo (settings page)", text: o.instructions });
     const merged: WatchConfig = {
       ...cfg,
       start: o.start ?? cfg.start,
       authors: o.onlyMine === undefined ? cfg.authors : o.onlyMine ? ["@me"] : [],
+      extraAllowedTools: [...cfg.extraAllowedTools, ...(o.allowedTools ?? [])],
+      ownerInstructions: [...global, ...repoInstr],
     };
     repos.push({ id, cfg: merged, enabled: o.enabled ?? true, source });
   }
@@ -78,6 +100,7 @@ export function effective(base: Config, ov: Overlay): Effective {
     maxParallel: ov.maxParallel ?? base.maxParallel,
     agent,
     repos,
+    globalInstructions: ov.globalInstructions ?? "",
   };
 }
 
@@ -109,9 +132,16 @@ export class SettingsStore {
     return eff;
   }
 
-  updateGeneral(p: { paused?: unknown; pollSeconds?: unknown; maxParallel?: unknown; agent?: Record<string, unknown> }): Effective {
+  updateGeneral(p: {
+    paused?: unknown;
+    pollSeconds?: unknown;
+    maxParallel?: unknown;
+    globalInstructions?: unknown;
+    agent?: Record<string, unknown>;
+  }): Effective {
     const next: Overlay = structuredClone(this.data);
     if (p.paused !== undefined) next.paused = !!p.paused;
+    if (p.globalInstructions !== undefined) next.globalInstructions = checkInstructions(p.globalInstructions);
     if (p.pollSeconds !== undefined) {
       const n = Number(p.pollSeconds);
       if (!Number.isInteger(n) || n < 10 || n > 3600) throw new Error("Poll interval must be 10 to 3600 seconds.");
@@ -150,7 +180,10 @@ export class SettingsStore {
     return this.commit(next);
   }
 
-  updateRepo(id: string, p: { enabled?: unknown; start?: unknown; onlyMine?: unknown }): Effective {
+  updateRepo(
+    id: string,
+    p: { enabled?: unknown; start?: unknown; onlyMine?: unknown; instructions?: unknown; allowedTools?: unknown },
+  ): Effective {
     if (!this.get().repos.some((r) => r.id === id)) throw new Error(`Unknown repo ${id}.`);
     const next: Overlay = structuredClone(this.data);
     const o = ((next.repos ??= {})[id] ??= {});
@@ -160,6 +193,8 @@ export class SettingsStore {
       o.start = p.start;
     }
     if (p.onlyMine !== undefined) o.onlyMine = !!p.onlyMine;
+    if (p.instructions !== undefined) o.instructions = checkInstructions(p.instructions);
+    if (p.allowedTools !== undefined) o.allowedTools = checkAllowedTools(p.allowedTools);
     return this.commit(next);
   }
 
@@ -197,4 +232,25 @@ export class SettingsStore {
     if (next.repos) delete next.repos[id];
     return this.commit(next);
   }
+}
+
+function checkInstructions(v: unknown): string {
+  const s = String(v ?? "");
+  if (s.length > MAX_INSTRUCTIONS) throw new Error(`Instructions are limited to ${MAX_INSTRUCTIONS} characters.`);
+  return s;
+}
+
+/** Accepts an array or newline/comma separated text of agent permission rules. */
+function checkAllowedTools(v: unknown): string[] {
+  const items = (Array.isArray(v) ? v.map(String) : String(v ?? "").split(/[\n,]+/))
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (items.length > 50) throw new Error("Up to 50 allowed commands per repo.");
+  for (const t of items) {
+    if (t.length > 200) throw new Error("Each allowed command rule must be under 200 characters.");
+    if (!/^[A-Za-z][\w-]*(\(.*\))?$/.test(t)) {
+      throw new Error(`"${t}" isn't a permission rule. Use the agent's syntax, like shell(npm:*) for Copilot or Bash(npm test:*) for Claude Code.`);
+    }
+  }
+  return items;
 }

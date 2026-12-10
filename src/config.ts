@@ -1,8 +1,15 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { parse } from "smol-toml";
 import type { AgentConfig } from "./agent.js";
+
+/** Instructions from the person running the steward: inline text or a file (re-read every run). */
+export interface InstructionSource {
+  label: string;
+  text?: string;
+  file?: string;
+}
 
 export interface WatchConfig {
   provider: "github" | "azure-devops";
@@ -24,6 +31,8 @@ export interface WatchConfig {
   trustedUsers: string[];
   includeBots: boolean;
   extraAllowedTools: string[];
+  /** Steward-side instructions for this repo (global ones are added by the settings layer). */
+  ownerInstructions: InstructionSource[];
   // github
   repo?: string;
   // azure devops
@@ -42,6 +51,8 @@ export interface Config {
   uiPort: number;
   /** Raw [defaults] table, used to fill in repos added from the settings page. */
   defaults: Record<string, any>;
+  /** Steward-side instructions for every repo. */
+  globalInstructions: InstructionSource[];
   agent: AgentConfig;
   watch: WatchConfig[];
 }
@@ -57,7 +68,17 @@ function pick<T>(...vals: (T | undefined)[]): T {
   throw new Error("no value");
 }
 
-export function parseConfig(text: string): Config {
+function instructionSources(t: Raw, scope: string, baseDir: string): InstructionSource[] {
+  const out: InstructionSource[] = [];
+  if (t.instructions_file) {
+    const f = String(t.instructions_file);
+    out.push({ label: `${scope} (${f})`, file: resolve(baseDir, expandHome(f)) });
+  }
+  if (t.instructions) out.push({ label: scope, text: String(t.instructions) });
+  return out;
+}
+
+export function parseConfig(text: string, baseDir = process.cwd()): Config {
   const raw = parse(text) as Raw;
   const d: Raw = raw.defaults ?? {};
   const a: Raw = raw.agent ?? {};
@@ -81,7 +102,7 @@ export function parseConfig(text: string): Config {
 
   // Repos can also be added from the settings page, so an empty list is allowed.
   const watches: Raw[] = raw.watch ?? [];
-  const watch = watches.map((w, i) => buildWatch(w, d, `watch[${i}]`));
+  const watch = watches.map((w, i) => buildWatch(w, d, `watch[${i}]`, baseDir));
 
   return {
     workdir: resolve(expandHome(raw.workdir ?? "~/.mike-pr-steward")),
@@ -89,13 +110,14 @@ export function parseConfig(text: string): Config {
     maxParallel: Number(raw.max_parallel ?? 0),
     uiPort: Number(raw.ui_port ?? 4141),
     defaults: d,
+    globalInstructions: instructionSources(raw, "All repos", baseDir),
     agent,
     watch,
   };
 }
 
 /** Build one watch from its raw TOML/JSON table plus [defaults]. */
-export function buildWatch(w: Raw, d: Raw, where: string): WatchConfig {
+export function buildWatch(w: Raw, d: Raw, where: string, baseDir = process.cwd()): WatchConfig {
   const provider = w.provider;
   if (provider !== "github" && provider !== "azure-devops") {
     throw new Error(`config: ${where}.provider must be "github" or "azure-devops"`);
@@ -115,6 +137,7 @@ export function buildWatch(w: Raw, d: Raw, where: string): WatchConfig {
     trustedUsers: pick(w.trusted_users, d.trusted_users, []),
     includeBots: pick(w.include_bots, d.include_bots, true),
     extraAllowedTools: w.extra_allowed_tools ?? [],
+    ownerInstructions: instructionSources(w, "This repo", baseDir),
     repo: w.repo,
     organization: w.organization,
     project: w.project,
@@ -133,5 +156,5 @@ export function buildWatch(w: Raw, d: Raw, where: string): WatchConfig {
 }
 
 export function loadConfig(path: string): Config {
-  return parseConfig(readFileSync(path, "utf8"));
+  return parseConfig(readFileSync(path, "utf8"), dirname(resolve(path)));
 }
