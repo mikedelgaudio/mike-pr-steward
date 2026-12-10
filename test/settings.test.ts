@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { after, test } from "node:test";
 import { parseConfig } from "../src/config.js";
 import { Runner } from "../src/runner.js";
@@ -200,7 +200,7 @@ extra_allowed_tools = ["shell(make:*)"]
   assert.deepEqual(r.cfg.ownerInstructions.map((i) => i.label), [
     "All repos", "All repos (settings page)", "This repo (agents/app.md)", "This repo (settings page)",
   ]);
-  assert.equal(r.cfg.ownerInstructions[2].file, "/home/me/steward/agents/app.md", "relative to the config file");
+  assert.equal(r.cfg.ownerInstructions[2].file, resolve("/home/me/steward", "agents/app.md"), "relative to the config file");
   assert.deepEqual(r.cfg.extraAllowedTools, ["shell(make:*)", "shell(acme:*)", "shell(npm:*)"]);
   assert.throws(() => s.updateRepo("github:me/app", { allowedTools: "rm -rf /" }), /permission rule/);
   assert.throws(() => s.updateGeneral({ globalInstructions: "x".repeat(20_001) }), /limited/);
