@@ -3,6 +3,10 @@
 # Where clones and state.json live. "~" works on Windows and macOS.
 workdir = "~/.mike-pr-steward"
 poll_seconds = 60
+# How many PRs the agent works on at once. 0 = no limit (each PR gets its own git worktree).
+max_parallel = 0
+# Local settings page at http://localhost:4141 (127.0.0.1 only). 0 turns it off.
+ui_port = 4141
 
 # The coding agent CLI that does the actual fixing.
 [agent]
@@ -37,6 +41,9 @@ max_runs_per_pr = 6
 log_tail_lines = 300
 include_bots = true               # act on review-bot findings (bugs/lint only)
 trusted_users = []
+
+# Repos to watch. You can also add, remove and toggle repos on the settings page;
+# those changes are saved in <workdir>/settings.json and override this file.
 
 # ---------------------------------------------------------------- GitHub ---
 [[watch]]

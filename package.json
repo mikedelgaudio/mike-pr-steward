@@ -1,6 +1,6 @@
 {
   "name": "mike-pr-steward",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Self-hosted PR steward: watches labeled pull requests on GitHub or Azure DevOps and uses Claude Code to fix failing checks, resolve merge conflicts, and address review feedback.",
   "license": "MIT",
   "type": "module",
@@ -20,7 +20,7 @@
     "build": "npm run clean && tsc -p tsconfig.json",
     "prepare": "npm run build",
     "start": "node dist/src/cli.js",
-    "test": "npm run build && node --test dist/test/unit.test.js dist/test/e2e.test.js"
+    "test": "npm run build && node --test dist/test/unit.test.js dist/test/settings.test.js dist/test/e2e.test.js"
   },
   "dependencies": {
     "cross-spawn": "^7.0.6",

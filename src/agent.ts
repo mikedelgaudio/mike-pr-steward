@@ -1,7 +1,7 @@
 import type { Check, Comment, PullRequest } from "./types.js";
 
-/** Written inside .git/ so it is never committed. */
-export const TASK_FILE = "steward-task.md";
+/** Written at the worktree root and git-ignored via info/exclude, so it is never committed. */
+export const TASK_FILE = ".steward-task.md";
 
 /**
  * One-line prompt handed to the agent CLI. Kept to a single line with no
@@ -9,7 +9,7 @@ export const TASK_FILE = "steward-task.md";
  * the task file.
  */
 export const KICKOFF_PROMPT =
-  "You are mike-pr-steward. Read the file .git/steward-task.md and follow its instructions exactly, then finish with the JSON block it asks for.";
+  "You are mike-pr-steward. Read the file .steward-task.md in the current directory and follow its instructions exactly, then finish with the JSON block it asks for.";
 
 export interface AgentResult {
   summary: string;

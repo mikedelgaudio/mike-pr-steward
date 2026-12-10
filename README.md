@@ -11,6 +11,10 @@ Open a pull request, add the `mike-pr-steward-watching` label (or let it auto-la
 
 It **never approves or merges**, never force-pushes, and stops when you remove the label or comment `@steward stop`.
 
+It works on **several PRs at once** (each in its own git worktree) and has a **local settings page** for repos, limits and live status.
+
+![Settings page](docs/settings-page.png)
+
 ## How it works
 
 ```mermaid
@@ -19,8 +23,8 @@ flowchart LR
     PR["Labeled PR:<br/>failing check, conflict, review comment"]
   end
   subgraph machine["Your machine"]
-    S["pr-steward daemon<br/>(polls every 60s)"]
-    W["Dedicated clone<br/>~/.mike-pr-steward/repos"]
+    S["pr-steward daemon<br/>(polls every 60s)<br/>settings page :4141"]
+    W["One worktree per PR<br/>~/.mike-pr-steward/worktrees"]
     A["Agent CLI<br/>copilot -p / claude -p"]
   end
   PR -- "gh / REST API" --> S
@@ -34,11 +38,12 @@ flowchart LR
 Each poll, for every PR carrying the label:
 
 1. **Pick up PRs.** Labeled PRs, PRs where a trusted person commented `@steward start` (one repo-wide API call on GitHub), and in auto mode, newly opened, reopened, ready-for-review or newly pushed PRs.
-2. **Detect work.** Failing checks (only once nothing is still pending), a merge conflict with the base branch, or new comments from trusted people/bots since the last run. Each head SHA is attempted at most once per problem type, so it never loops on the same failure.
-3. **Prepare.** Fetch into a dedicated clone, hard-reset to the PR branch, start `git merge origin/<base>` if there is a conflict, and write a task file (rules, default-branch instructions, log tails, comments) into `.git/` where it can never be committed.
-4. **Run the agent headless** with a one-line kickoff prompt. The agent may edit files and make local commits. It is denied `git push`, `reset`, `rebase`, `checkout`, `gh`, `az`, `curl`, etc. For Copilot CLI the built-in GitHub MCP server is disabled, so the agent cannot post, approve, or merge by itself.
-5. **Verify and publish.** Abort any half-finished merge, discard uncommitted leftovers, confirm the new commits only append to the branch (no rewritten history), then `git push` without force. If someone pushed in the meantime, the push fails and it retries next poll.
-6. **Report.** Post a summary comment ("Pushed `abc12345`. ...") and reply to each comment the agent was given. Everything it posts carries a hidden marker so it never responds to itself.
+2. **Detect work.** Failing checks (only once nothing is still pending), a merge conflict with the base branch, or new comments from trusted people/bots since the last run. Each head SHA is attempted at most once per problem type, so it never loops on the same failure. This is cheap and happens for every PR on every poll.
+3. **Queue it.** PRs that need work are handed to a runner that works on them in parallel, up to your limit (none by default). A PR that is still being worked on is never picked up twice.
+4. **Prepare.** Fetch (one fetch at a time per repo), then reset the PR's own git worktree to its branch. Start `git merge origin/<base>` if there is a conflict, and write a task file (rules, default-branch instructions, log tails, comments) that git is told to ignore.
+5. **Run the agent headless** with a one-line kickoff prompt. The agent may edit files and make local commits. It is denied `git push`, `reset`, `rebase`, `checkout`, `gh`, `az`, `curl`, etc. For Copilot CLI the built-in GitHub MCP server is disabled, so the agent cannot post, approve, or merge by itself.
+6. **Verify and publish.** Abort any half-finished merge, discard uncommitted leftovers, confirm the new commits only append to the branch (no rewritten history), then `git push` without force. If someone pushed in the meantime, the push fails and it retries next poll.
+7. **Report.** Post a summary comment ("Pushed `abc12345`. ...") and reply to each comment the agent was given. Everything it posts carries a hidden marker so it never responds to itself.
 
 The daemon owns every interaction with the platform; the agent only touches the local checkout. That split is the same idea PR Steward uses, where the session's GitHub token lives outside the agent's sandbox.
 
@@ -58,6 +63,8 @@ The daemon owns every interaction with the platform; the agent only touches the 
 | Reads instruction files from the default branch | Same: `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md` and `.github/instructions/*.instructions.md` are read from the default branch and put in the task. The agent's own loading is off (`--no-custom-instructions` / `--safe-mode`), so a PR can't change its own rules or add hooks |
 | Never approves or merges | Same; agent has no platform access at all |
 | Acts as the Claude GitHub App, runs in Anthropic's cloud | Acts as **you** (your `gh` / `az` login), runs on **your machine** |
+| Each PR in its own cloud session, all in parallel | Each PR in its own git worktree, all in parallel; optional limit |
+| Settings page with per-repo on/off | Local settings page: per-repo on/off, start mode, only-my-PRs, add/remove repos, agent, limits, pause, live status |
 | Org spend limits | Per-run caps: `max_ai_credits` (Copilot) / `max_budget_usd` (Claude); `max_runs_per_pr` |
 | Webhook-driven | Polling (works behind NAT, no public endpoint needed) |
 
@@ -145,6 +152,19 @@ Run it in the background:
 
 The machine needs to be awake for it to work. Laptops that sleep will catch up on the next poll after waking.
 
+## Settings page
+
+While the steward runs, open **http://localhost:4141**. From there you can:
+
+- see which PRs are being worked on right now, which are waiting, and recent activity
+- pause and resume everything
+- turn each repo on or off, choose how it starts (when labeled or asked, or automatically), and limit it to your own PRs
+- add or remove repos (GitHub or Azure DevOps) without editing files
+- switch between Copilot CLI and Claude Code, pick a model, and set a per-run cost cap
+- set how many PRs are worked on at the same time (no limit by default)
+
+Changes take effect right away, without a restart. They're saved in `~/.mike-pr-steward/settings.json` and layered over your config file, which is never rewritten. The page only listens on 127.0.0.1, refuses requests addressed to other hostnames, and needs a per-session token for every change.
+
 ## Day-to-day
 
 | You want to... | Do this |
@@ -152,6 +172,8 @@ The machine needs to be awake for it to work. Laptops that sleep will catch up o
 | Start on a PR | Add the `mike-pr-steward-watching` label (ADO: a tag), or comment `@steward start` |
 | Stop on a PR | Remove the label, or comment `@steward stop` |
 | Restart after it paused | Remove and re-add the label |
+| Pause everything | Settings page, **Pause all** |
+| Limit how many run at once | Settings page, **PRs worked on at the same time** |
 | Give it standing instructions | Put them in `AGENTS.md`, `CLAUDE.md` or `.github/copilot-instructions.md` on the default branch |
 
 ## Safety notes

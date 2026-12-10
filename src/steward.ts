@@ -1,17 +1,20 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { buildTask, TASK_FILE, type Agent, type AgentResult } from "./agent.js";
 import type { WatchConfig } from "./config.js";
 import { run } from "./exec.js";
 import { log } from "./log.js";
+import type { Runner } from "./runner.js";
 import type { State } from "./state.js";
-import type { Comment, Provider, PullRequest } from "./types.js";
+import type { Check, Comment, Provider, PullRequest } from "./types.js";
 
 export interface Ctx {
   workdir: string;
+  /** The agent to use for new jobs (may be swapped when settings change). */
   agent: Agent;
   state: State;
   dryRun: boolean;
+  runner: Runner;
 }
 
 export interface Watch {
@@ -23,28 +26,63 @@ const git = (args: string[], cwd: string, env: Record<string, string> = {}, chec
   run("git", args, { cwd, env, check, timeoutMs: 900_000 });
 
 const hasLabel = (pr: PullRequest, label: string) => pr.labels.some((l) => l.toLowerCase() === label.toLowerCase());
+const mentions = (body: string, phrase: string) => !!phrase && body.toLowerCase().includes(phrase.toLowerCase());
+const safe = (s: string) => s.replace(/[^A-Za-z0-9._-]+/g, "__");
 
-function checkoutDir(workdir: string, providerId: string): string {
-  return join(workdir, "repos", providerId.replace(/[^A-Za-z0-9._-]+/g, "__"));
+// ---------------------------------------------------------------------------
+// checkouts: one shared clone per repo, one git worktree per PR
+// ---------------------------------------------------------------------------
+
+export const cloneDir = (workdir: string, providerId: string) => join(workdir, "repos", safe(providerId));
+export const worktreeDir = (workdir: string, providerId: string, prId: string) =>
+  join(workdir, "worktrees", safe(providerId), `pr-${safe(prId)}`);
+
+async function gitPath(dir: string, name: string): Promise<string> {
+  const out = (await git(["rev-parse", "--git-path", name], dir)).stdout.trim();
+  return resolve(dir, out);
 }
 
-async function ensureCheckout(ctx: Ctx, provider: Provider): Promise<string> {
-  const dir = checkoutDir(ctx.workdir, provider.id);
-  const env = await provider.gitEnv();
-  if (!existsSync(join(dir, ".git"))) {
-    mkdirSync(join(ctx.workdir, "repos"), { recursive: true });
-    await git(["clone", await provider.cloneUrl(), dir], ctx.workdir, env);
-  }
-  await git(["fetch", "origin", "--prune"], dir, env);
-  return dir;
-}
+/** Fetch the repo and make sure this PR has a worktree. Fetching is serialized per repo. */
+async function prepareWorktree(ctx: Ctx, provider: Provider, pr: PullRequest): Promise<string> {
+  const main = cloneDir(ctx.workdir, provider.id);
+  const wt = worktreeDir(ctx.workdir, provider.id, pr.id);
+  await ctx.runner.withLock(`repo:${provider.id}`, async () => {
+    const env = await provider.gitEnv();
+    if (!existsSync(join(main, ".git"))) {
+      mkdirSync(join(ctx.workdir, "repos"), { recursive: true });
+      await git(["clone", "--no-checkout", await provider.cloneUrl(), main], ctx.workdir, env);
+    }
+    // The task file lives at each worktree's root; never let it be committed.
+    const exclude = join(main, ".git", "info", "exclude");
+    mkdirSync(join(main, ".git", "info"), { recursive: true });
+    const cur = existsSync(exclude) ? readFileSync(exclude, "utf8") : "";
+    if (!cur.split(/\r?\n/).includes(TASK_FILE)) writeFileSync(exclude, `${cur}${cur.endsWith("\n") || !cur ? "" : "\n"}${TASK_FILE}\n`);
 
-async function resetToBranch(dir: string, branch: string): Promise<void> {
-  if (existsSync(join(dir, ".git", "MERGE_HEAD"))) await git(["merge", "--abort"], dir, {}, false);
-  await git(["checkout", "-B", branch, `origin/${branch}`], dir);
-  await git(["reset", "--hard", `origin/${branch}`], dir);
+    await git(["fetch", "origin", "--prune"], main, env);
+    if (!existsSync(join(wt, ".git"))) {
+      await git(["worktree", "prune"], main, {}, false);
+      mkdirSync(join(wt, ".."), { recursive: true });
+      await git(["worktree", "add", "--detach", "--force", wt, `origin/${pr.headBranch}`], main);
+    }
+  });
+
+  if (existsSync(await gitPath(wt, "MERGE_HEAD"))) await git(["merge", "--abort"], wt, {}, false);
+  await git(["checkout", "--detach", "--force", `origin/${pr.headBranch}`], wt);
+  await git(["reset", "--hard", `origin/${pr.headBranch}`], wt);
   // -fd (not -fdx): keep ignored files like node_modules so test runs stay fast.
-  await git(["clean", "-fd"], dir);
+  await git(["clean", "-fd"], wt);
+  return wt;
+}
+
+async function removeWorktree(ctx: Ctx, providerId: string, prId: string): Promise<void> {
+  const main = cloneDir(ctx.workdir, providerId);
+  const wt = worktreeDir(ctx.workdir, providerId, prId);
+  if (!existsSync(wt)) return;
+  await ctx.runner.withLock(`repo:${providerId}`, async () => {
+    await git(["worktree", "remove", "--force", wt], main, {}, false);
+    rmSync(wt, { recursive: true, force: true });
+    await git(["worktree", "prune"], main, {}, false);
+  });
 }
 
 const INSTRUCTION_FILE = /^(AGENTS\.md|CLAUDE\.md|\.github\/copilot-instructions\.md|\.github\/instructions\/[^/]+\.instructions\.md)$/;
@@ -65,7 +103,9 @@ export async function readDefaultBranchInstructions(dir: string, fallbackBranch:
   return { branch: ref.replace(/^origin\//, ""), files: out };
 }
 
-const mentions = (body: string, phrase: string) => !!phrase && body.toLowerCase().includes(phrase.toLowerCase());
+// ---------------------------------------------------------------------------
+// assessing a PR (cheap, inline) and working on it (agent run, queued)
+// ---------------------------------------------------------------------------
 
 async function selectNewComments(provider: Provider, pr: PullRequest, st: { seen: string[] | null }, handleExisting: boolean) {
   const all = await provider.comments(pr);
@@ -94,19 +134,20 @@ async function eligibleForAuto(provider: Provider, cfg: WatchConfig, pr: PullReq
   return provider.authorCanWrite(pr);
 }
 
-type Outcome = "idle" | "worked" | "stopped";
+export interface Plan {
+  key: string;
+  failing: Check[];
+  doChecks: boolean;
+  doConflict: boolean;
+  comments: Comment[];
+  allIds: string[];
+}
 
-export async function handlePr(ctx: Ctx, w: Watch, pr: PullRequest): Promise<Outcome> {
+/** Decide whether a labeled PR needs work. Handles stop commands and the run cap. */
+export async function assessPr(ctx: Ctx, w: Watch, pr: PullRequest): Promise<Plan | "idle" | "stopped"> {
   const { provider, cfg } = w;
   const key = `${provider.id}#${pr.id}`;
-  if (pr.isFork) {
-    log.debug(`${key}: fork PR, skipping`);
-    return "idle";
-  }
-  if (pr.isDraft && !cfg.includeDrafts) {
-    log.debug(`${key}: draft, skipping`);
-    return "idle";
-  }
+  if (pr.isFork || (pr.isDraft && !cfg.includeDrafts)) return "idle";
   const st = ctx.state.pr(key);
 
   const { fresh, allIds } = await selectNewComments(provider, pr, st, cfg.handleExistingComments);
@@ -117,7 +158,7 @@ export async function handlePr(ctx: Ctx, w: Watch, pr: PullRequest): Promise<Out
     log.info(`${key}: stop requested by @${stopper.user}`);
     if (!ctx.dryRun) {
       await provider.removeLabel(pr, cfg.label);
-      await provider.reply(pr, stopper, "Stopped. I won't push to this PR again unless the label is added back.");
+      await provider.reply(pr, stopper, "Stopped. I won't push to this PR again unless it's started again.");
     }
     ctx.state.release(key);
     return "stopped";
@@ -125,7 +166,6 @@ export async function handlePr(ctx: Ctx, w: Watch, pr: PullRequest): Promise<Out
 
   // Start/stop commands are instructions to the steward, not review feedback.
   const comments = fresh.filter((c) => !mentions(c.body, cfg.startCommand) && !mentions(c.body, cfg.stopCommand));
-
   if (st.gaveUp) return "idle";
 
   const sha = pr.headSha;
@@ -141,7 +181,7 @@ export async function handlePr(ctx: Ctx, w: Watch, pr: PullRequest): Promise<Out
   }
 
   if (st.runs >= cfg.maxRunsPerPr) {
-    log.warn(`${key}: reached max_runs_per_pr (${cfg.maxRunsPerPr}), stopping`);
+    log.warn(`${key}: reached max_runs_per_pr (${cfg.maxRunsPerPr}), pausing`);
     if (!ctx.dryRun) {
       await provider.postComment(
         pr,
@@ -155,20 +195,27 @@ export async function handlePr(ctx: Ctx, w: Watch, pr: PullRequest): Promise<Out
   log.info(
     `${key}: work: checks=[${doChecks ? failing.map((f) => f.name).join(", ") : ""}] conflict=${doConflict} comments=${comments.length}`,
   );
-  if (ctx.dryRun) return "idle";
+  return { key, failing, doChecks, doConflict, comments, allIds };
+}
 
-  const dir = await ensureCheckout(ctx, provider);
-  await resetToBranch(dir, pr.headBranch);
+/** Do the planned work in this PR's own worktree. Safe to run alongside other PRs. */
+export async function workPr(ctx: Ctx, w: Watch, pr: PullRequest, plan: Plan, agent: Agent): Promise<void> {
+  const { provider, cfg } = w;
+  const { key, failing, doChecks, doConflict, comments } = plan;
+  const st = ctx.state.pr(key);
+  const sha = pr.headSha;
+
+  const dir = await prepareWorktree(ctx, provider, pr);
   const head = (await git(["rev-parse", "HEAD"], dir)).stdout.trim();
   if (head !== sha) {
     log.info(`${key}: branch moved (${head.slice(0, 8)} != ${sha.slice(0, 8)}), retrying next poll`);
-    return "idle";
+    return;
   }
 
   st.runs += 1;
   if (doChecks) st.attempted.push(`${sha}:checks`);
   if (doConflict) st.attempted.push(`${sha}:conflict`);
-  st.seen = allIds;
+  st.seen = plan.allIds;
   ctx.state.save();
 
   let conflictFiles: string[] = [];
@@ -194,12 +241,13 @@ export async function handlePr(ctx: Ctx, w: Watch, pr: PullRequest): Promise<Out
       conflictFiles,
       comments,
     });
-    writeFileSync(join(dir, ".git", TASK_FILE), task);
-    result = await ctx.agent.run(dir, cfg.extraAllowedTools);
+    writeFileSync(join(dir, TASK_FILE), task);
+    log.info(`${key}: running ${agent.name}`);
+    result = await agent.run(dir, cfg.extraAllowedTools);
   }
 
   // Throw away anything the agent left half-done.
-  if (existsSync(join(dir, ".git", "MERGE_HEAD"))) {
+  if (existsSync(await gitPath(dir, "MERGE_HEAD"))) {
     log.warn(`${key}: merge was not completed, aborting it`);
     await git(["merge", "--abort"], dir, {}, false);
   }
@@ -239,17 +287,18 @@ export async function handlePr(ctx: Ctx, w: Watch, pr: PullRequest): Promise<Out
     }
   }
   log.info(`${key}: done (pushed=${pushed})`);
-  return "worked";
 }
+
+// ---------------------------------------------------------------------------
+// polling
+// ---------------------------------------------------------------------------
 
 /**
  * Look for "@steward start" comments on open, unlabeled PRs and opt them in.
- * Returns the keys of PRs that were started.
  */
-async function processStartCommands(ctx: Ctx, w: Watch, prs: PullRequest[]): Promise<Set<string>> {
+async function processStartCommands(ctx: Ctx, w: Watch, prs: PullRequest[]): Promise<void> {
   const { provider, cfg } = w;
-  const started = new Set<string>();
-  if (!cfg.startCommand) return started;
+  if (!cfg.startCommand) return;
   const now = new Date().toISOString();
   // First run: only look back a few minutes so old comments don't trigger anything.
   const since = ctx.state.lastStartScan(provider.id) ?? new Date(Date.now() - 10 * 60_000).toISOString();
@@ -272,14 +321,20 @@ async function processStartCommands(ctx: Ctx, w: Watch, prs: PullRequest[]): Pro
       await provider.addLabel(pr, cfg.label);
       pr.labels.push(cfg.label);
       ctx.state.unrelease(key);
-      await provider.reply(pr, comment, `On it. I'll watch this PR for failing checks, merge conflicts, and review feedback. Comment \`${cfg.stopCommand}\` or remove the \`${cfg.label}\` label to stop me.`);
-      started.add(key);
+      await provider.reply(
+        pr,
+        comment,
+        `On it. I'll watch this PR for failing checks, merge conflicts, and review feedback. Comment \`${cfg.stopCommand}\` or remove the \`${cfg.label}\` label to stop me.`,
+      );
     }
   }
   ctx.state.setStartScan(provider.id, now);
-  return started;
 }
 
+/**
+ * One poll: discover PRs, handle start/stop and auto-labeling inline, and queue
+ * agent work on the runner. Returns without waiting for queued work.
+ */
 export async function tick(ctx: Ctx, watches: Watch[]): Promise<void> {
   for (const w of watches) {
     const { provider, cfg } = w;
@@ -333,14 +388,36 @@ export async function tick(ctx: Ctx, watches: Watch[]): Promise<void> {
         }
         if (!labeled) continue;
         watched.add(key);
-        if ((await handlePr(ctx, w, pr)) === "stopped") watched.delete(key);
+        if (ctx.runner.isBusy(key)) continue; // already being worked on
+
+        const plan = await assessPr(ctx, w, pr);
+        if (plan === "stopped") watched.delete(key);
+        if (typeof plan !== "object" || ctx.dryRun) continue;
+
+        const agent = ctx.agent;
+        ctx.runner.submit({ key, title: pr.title, url: pr.url }, async () => {
+          try {
+            await workPr(ctx, w, pr, plan, agent);
+          } catch (e) {
+            log.error(`${key}: ${(e as Error).stack ?? e}`);
+          } finally {
+            ctx.state.save();
+          }
+        });
       } catch (e) {
         log.error(`${key}: ${(e as Error).stack ?? e}`);
         if (hasLabel(pr, cfg.label)) watched.add(key); // keep state on transient errors
       }
       ctx.state.save();
     }
-    for (const k of ctx.state.reconcile(provider.id, watched, open)) log.info(`${k}: no longer watched`);
+
+    for (const k of ctx.state.reconcile(provider.id, watched, open)) {
+      log.info(`${k}: no longer watched`);
+      if (!ctx.runner.isBusy(k)) {
+        const prId = k.slice(provider.id.length + 1);
+        await removeWorktree(ctx, provider.id, prId).catch(() => {});
+      }
+    }
     ctx.state.save();
   }
 }

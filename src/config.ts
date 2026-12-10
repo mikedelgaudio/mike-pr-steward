@@ -36,6 +36,12 @@ export interface WatchConfig {
 export interface Config {
   workdir: string;
   pollSeconds: number;
+  /** How many PRs the agent may work on at once. 0 = no limit. */
+  maxParallel: number;
+  /** Port for the local settings page (127.0.0.1 only). 0 = off. */
+  uiPort: number;
+  /** Raw [defaults] table, used to fill in repos added from the settings page. */
+  defaults: Record<string, any>;
   agent: AgentConfig;
   watch: WatchConfig[];
 }
@@ -73,52 +79,57 @@ export function parseConfig(text: string): Config {
     throw new Error("config: agent.max_ai_credits must be at least 30 (Copilot CLI minimum)");
   }
 
+  // Repos can also be added from the settings page, so an empty list is allowed.
   const watches: Raw[] = raw.watch ?? [];
-  if (!watches.length) throw new Error("config: add at least one [[watch]] entry");
-
-  const watch = watches.map((w, i): WatchConfig => {
-    const provider = w.provider;
-    if (provider !== "github" && provider !== "azure-devops") {
-      throw new Error(`config: watch[${i}].provider must be "github" or "azure-devops"`);
-    }
-    const out: WatchConfig = {
-      provider,
-      label: pick(w.label, d.label, "mike-pr-steward-watching"),
-      start: pick(w.start, d.start, "label"),
-      authors: pick(w.authors, d.authors, []),
-      stopCommand: pick(w.stop_command, d.stop_command, "@steward stop"),
-      startCommand: pick(w.start_command, d.start_command, "@steward start"),
-      includeDrafts: pick(w.include_drafts, d.include_drafts, false),
-      handleExistingComments: pick(w.handle_existing_comments, d.handle_existing_comments, true),
-      maxRunsPerPr: pick(w.max_runs_per_pr, d.max_runs_per_pr, 6),
-      logTailLines: pick(w.log_tail_lines, d.log_tail_lines, 300),
-      trust: pick(w.trust, d.trust, provider === "github" ? "write" : "any"),
-      trustedUsers: pick(w.trusted_users, d.trusted_users, []),
-      includeBots: pick(w.include_bots, d.include_bots, true),
-      extraAllowedTools: w.extra_allowed_tools ?? [],
-      repo: w.repo,
-      organization: w.organization,
-      project: w.project,
-      auth: w.auth ?? "az",
-      patEnv: w.pat_env ?? "AZURE_DEVOPS_PAT",
-    };
-    if (!out.repo) throw new Error(`config: watch[${i}].repo is required`);
-    if (out.start !== "auto" && out.start !== "label") throw new Error(`config: watch[${i}].start must be "auto" or "label"`);
-    if (provider === "azure-devops" && (!out.organization || !out.project)) {
-      throw new Error(`config: watch[${i}] needs organization and project for azure-devops`);
-    }
-    if (provider === "azure-devops" && out.trust === "write") {
-      throw new Error(`config: watch[${i}] trust="write" is GitHub-only; use "any" or "list"`);
-    }
-    return out;
-  });
+  const watch = watches.map((w, i) => buildWatch(w, d, `watch[${i}]`));
 
   return {
     workdir: resolve(expandHome(raw.workdir ?? "~/.mike-pr-steward")),
     pollSeconds: Number(raw.poll_seconds ?? 60),
+    maxParallel: Number(raw.max_parallel ?? 0),
+    uiPort: Number(raw.ui_port ?? 4141),
+    defaults: d,
     agent,
     watch,
   };
+}
+
+/** Build one watch from its raw TOML/JSON table plus [defaults]. */
+export function buildWatch(w: Raw, d: Raw, where: string): WatchConfig {
+  const provider = w.provider;
+  if (provider !== "github" && provider !== "azure-devops") {
+    throw new Error(`config: ${where}.provider must be "github" or "azure-devops"`);
+  }
+  const out: WatchConfig = {
+    provider,
+    label: pick(w.label, d.label, "mike-pr-steward-watching"),
+    start: pick(w.start, d.start, "label"),
+    authors: pick(w.authors, d.authors, []),
+    stopCommand: pick(w.stop_command, d.stop_command, "@steward stop"),
+    startCommand: pick(w.start_command, d.start_command, "@steward start"),
+    includeDrafts: pick(w.include_drafts, d.include_drafts, false),
+    handleExistingComments: pick(w.handle_existing_comments, d.handle_existing_comments, true),
+    maxRunsPerPr: pick(w.max_runs_per_pr, d.max_runs_per_pr, 6),
+    logTailLines: pick(w.log_tail_lines, d.log_tail_lines, 300),
+    trust: pick(w.trust, d.trust, provider === "github" ? "write" : "any"),
+    trustedUsers: pick(w.trusted_users, d.trusted_users, []),
+    includeBots: pick(w.include_bots, d.include_bots, true),
+    extraAllowedTools: w.extra_allowed_tools ?? [],
+    repo: w.repo,
+    organization: w.organization,
+    project: w.project,
+    auth: w.auth ?? "az",
+    patEnv: w.pat_env ?? "AZURE_DEVOPS_PAT",
+  };
+  if (!out.repo) throw new Error(`config: ${where}.repo is required`);
+  if (out.start !== "auto" && out.start !== "label") throw new Error(`config: ${where}.start must be "auto" or "label"`);
+  if (provider === "azure-devops" && (!out.organization || !out.project)) {
+    throw new Error(`config: ${where} needs organization and project for azure-devops`);
+  }
+  if (provider === "azure-devops" && out.trust === "write") {
+    throw new Error(`config: ${where} trust="write" is GitHub-only; use "any" or "list"`);
+  }
+  return out;
 }
 
 export function loadConfig(path: string): Config {

@@ -23,7 +23,8 @@ for (const r of required) {
   }
 }
 
-const task = readFileSync(".git/steward-task.md", "utf8");
+const task = readFileSync(".steward-task.md", "utf8");
+if (process.env.FAKE_AGENT_SLEEP_MS) await new Promise((r) => setTimeout(r, Number(process.env.FAKE_AGENT_SLEEP_MS)));
 const commentId = /\[id=([^\s\]]+)/.exec(task)?.[1];
 
 const conflictSection = task.split("## Merge conflict")[1]?.split("Resolve every")[0] ?? "";

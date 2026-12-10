@@ -124,6 +124,11 @@ export class State {
     return dropped;
   }
 
+  /** Per-PR status for the settings page. */
+  summary(): { key: string; runs: number; paused: boolean }[] {
+    return Object.entries(this.data.prs).map(([key, s]) => ({ key, runs: s.runs, paused: s.gaveUp }));
+  }
+
   save(): void {
     const tmp = this.path + ".tmp";
     writeFileSync(tmp, JSON.stringify(this.data, null, 2));
