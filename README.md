@@ -269,6 +269,3 @@ The end-to-end tests use a fake agent CLI (`test/fixtures/fake-agent.mjs`) that 
 
 Adding a provider (GitLab, Bitbucket, ...) means implementing the `Provider` interface in [`src/types.ts`](src/types.ts). Adding an agent means implementing `Agent` in [`src/agent.ts`](src/agent.ts).
 
-## License
-
-MIT

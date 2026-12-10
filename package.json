@@ -2,7 +2,6 @@
   "name": "mike-pr-steward",
   "version": "0.3.1",
   "description": "Self-hosted PR steward: watches labeled pull requests on GitHub or Azure DevOps and uses Claude Code to fix failing checks, resolve merge conflicts, and address review feedback.",
-  "license": "MIT",
   "type": "module",
   "bin": {
     "pr-steward": "dist/src/cli.js"
