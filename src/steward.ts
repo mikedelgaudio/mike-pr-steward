@@ -6,7 +6,7 @@ import { run } from "./exec.js";
 import { log } from "./log.js";
 import type { Runner } from "./runner.js";
 import type { State } from "./state.js";
-import type { Check, Comment, Provider, PullRequest } from "./types.js";
+import { ProviderError, type Check, type Comment, type Provider, type PullRequest } from "./types.js";
 
 export interface Ctx {
   workdir: string;
@@ -28,6 +28,27 @@ const git = (args: string[], cwd: string, env: Record<string, string> = {}, chec
 const hasLabel = (pr: PullRequest, label: string) => pr.labels.some((l) => l.toLowerCase() === label.toLowerCase());
 const mentions = (body: string, phrase: string) => !!phrase && body.toLowerCase().includes(phrase.toLowerCase());
 const safe = (s: string) => s.replace(/[^A-Za-z0-9._-]+/g, "__");
+
+/** Last error logged per scope, so a problem that persists across polls is logged once, not every minute. */
+const lastError = new Map<string, string>();
+
+/**
+ * Log a failed platform call. Temporary problems (timeouts, rate limits, outages) are
+ * warnings that retry next poll; anything else is an error the owner needs to fix.
+ */
+function reportError(scope: string, what: string, e: unknown): void {
+  const transient = e instanceof ProviderError && e.transient;
+  const msg = e instanceof ProviderError ? e.message : ((e as Error)?.stack ?? String(e));
+  const line = `${scope}: ${what}${transient ? " (will retry next poll)" : ""}: ${msg}`;
+  if (lastError.get(scope) === msg) {
+    log.debug(line);
+    return;
+  }
+  lastError.set(scope, msg);
+  if (transient) log.warn(line);
+  else log.error(line);
+}
+const clearError = (scope: string) => lastError.delete(scope);
 
 // ---------------------------------------------------------------------------
 // checkouts: one shared clone per repo, one git worktree per PR
@@ -187,10 +208,13 @@ export async function assessPr(ctx: Ctx, w: Watch, pr: PullRequest): Promise<Pla
   if (st.gaveUp) return "idle";
 
   const sha = pr.headSha;
-  const checks = await provider.checks(pr);
+  // Failing checks are only acted on once per commit, so once that's happened there's
+  // no need to read them again until the next push.
+  const checksDone = st.attempted.includes(`${sha}:checks`);
+  const checks = checksDone ? [] : await provider.checks(pr);
   const failing = checks.filter((c) => c.state === "failed");
   const pending = checks.filter((c) => c.state === "pending");
-  const doChecks = failing.length > 0 && pending.length === 0 && !st.attempted.includes(`${sha}:checks`);
+  const doChecks = failing.length > 0 && pending.length === 0 && !checksDone;
   const doConflict = pr.conflicting === true && !st.attempted.includes(`${sha}:conflict`);
 
   if (!doChecks && !doConflict && comments.length === 0) {
@@ -333,6 +357,16 @@ export async function workPr(
       await provider.reply(pr, c, r.body.trim());
     } catch (e) {
       log.error(`${key}: reply to ${c.id} failed: ${(e as Error).message}`);
+      continue;
+    }
+    // Only when the fix actually reached the PR, so a reviewer never sees a thread
+    // resolved for a change that isn't there.
+    if (pushed && r.fixed && cfg.resolveThreads) {
+      try {
+        await provider.resolveThread(pr, c);
+      } catch (e) {
+        log.warn(`${key}: couldn't resolve the thread for ${c.id}: ${(e as Error).message}`);
+      }
     }
   }
   log.info(`${key}: done (pushed=${pushed})`);
@@ -349,8 +383,12 @@ async function processStartCommands(ctx: Ctx, w: Watch, prs: PullRequest[]): Pro
   const { provider, cfg } = w;
   if (!cfg.startCommand) return;
   const now = new Date().toISOString();
+  const last = ctx.state.lastStartScan(provider.id);
+  // Providers without a repo-wide comment feed read every open PR's comments to find
+  // start commands, so they scan less often than they poll.
+  if (last && provider.startScanSeconds && Date.now() - Date.parse(last) < provider.startScanSeconds * 1000) return;
   // First run: only look back a few minutes so old comments don't trigger anything.
-  const since = ctx.state.lastStartScan(provider.id) ?? new Date(Date.now() - 10 * 60_000).toISOString();
+  const since = last ?? new Date(Date.now() - 10 * 60_000).toISOString();
   const candidates = prs.filter((p) => !hasLabel(p, cfg.label) && !p.isFork);
   if (candidates.length) {
     const byId = new Map(candidates.map((p) => [p.id, p]));
@@ -393,9 +431,10 @@ export async function tick(ctx: Ctx, watches: Watch[]): Promise<void> {
       const needAll = cfg.start === "auto" || !!cfg.startCommand;
       prs = await provider.listOpen(needAll ? undefined : cfg.label);
     } catch (e) {
-      log.error(`${provider.id}: listing PRs failed: ${(e as Error).message}`);
+      reportError(provider.id, "listing PRs failed", e);
       continue;
     }
+    clearError(provider.id);
     const keyOf = (p: PullRequest) => `${provider.id}#${p.id}`;
     const open = new Set(prs.map(keyOf));
 
@@ -411,8 +450,9 @@ export async function tick(ctx: Ctx, watches: Watch[]): Promise<void> {
 
     try {
       await processStartCommands(ctx, w, prs);
+      clearError(`${provider.id} start`);
     } catch (e) {
-      log.error(`${provider.id}: checking start commands failed: ${(e as Error).message}`);
+      reportError(`${provider.id} start`, "checking start commands failed", e);
     }
 
     const watched = new Set<string>();
@@ -441,6 +481,7 @@ export async function tick(ctx: Ctx, watches: Watch[]): Promise<void> {
         if (ctx.runner.isBusy(key)) continue; // already being worked on
 
         const plan = await assessPr(ctx, w, pr);
+        clearError(key);
         if (plan === "stopped") watched.delete(key);
         if (typeof plan !== "object" || ctx.dryRun) continue;
 
@@ -455,7 +496,7 @@ export async function tick(ctx: Ctx, watches: Watch[]): Promise<void> {
           }
         });
       } catch (e) {
-        log.error(`${key}: ${(e as Error).stack ?? e}`);
+        reportError(key, "checking the PR failed", e);
         if (hasLabel(pr, cfg.label)) watched.add(key); // keep state on transient errors
       }
       ctx.state.save();

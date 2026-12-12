@@ -11,7 +11,8 @@ import type { WatchConfig } from "../src/config.js";
 import { Runner } from "../src/runner.js";
 import { State } from "../src/state.js";
 import { stopWatching, tick, worktreeDir, type Ctx, type Watch } from "../src/steward.js";
-import type { Check, Comment, Provider, PullRequest } from "../src/types.js";
+import { recentLines } from "../src/log.js";
+import { ProviderError, type Check, type Comment, type Provider, type PullRequest } from "../src/types.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fakeAgent = resolve(here, "../../test/fixtures/fake-agent.mjs");
@@ -39,6 +40,12 @@ class FakeProvider implements Provider {
   readonly marker = "<!-- mike-pr-steward -->";
   posted: { pr: string; body: string }[] = [];
   replies: { pr: string; id: string; body: string }[] = [];
+  resolved: { pr: string; id: string }[] = [];
+  checksReads = 0;
+  commentScans = 0;
+  /** Thrown by the next listOpen calls (simulates outages and rate limits). */
+  listError: Error | null = null;
+  startScanSeconds?: number;
   prs: FakePr[];
 
   constructor(private origin: string, branches: string[]) {
@@ -50,6 +57,7 @@ class FakeProvider implements Provider {
   private find(pr: PullRequest) { return this.prs.find((p) => p.id === pr.id)!; }
 
   async listOpen(onlyLabel?: string): Promise<PullRequest[]> {
+    if (this.listError) throw this.listError;
     return this.prs
       .filter((p) => !p.closed && (!onlyLabel || p.labels.includes(onlyLabel)))
       .map((p) => ({
@@ -60,10 +68,11 @@ class FakeProvider implements Provider {
       }));
   }
   async isOpen(pr: PullRequest) { return !this.find(pr).closed; }
-  async checks(pr: PullRequest) { return this.find(pr).checks; }
+  async checks(pr: PullRequest) { this.checksReads++; return this.find(pr).checks; }
   async failedLogs() { return {}; }
   async comments(pr: PullRequest) { return this.find(pr).comments; }
   async recentComments(_prs: PullRequest[], since: string) {
+    this.commentScans++;
     return this.prs.flatMap((p) =>
       p.comments.filter((c) => c.createdAt && Date.parse(c.createdAt) > Date.parse(since)).map((comment) => ({ prId: p.id, comment })),
     );
@@ -73,6 +82,7 @@ class FakeProvider implements Provider {
   async currentUserId() { return "mike"; }
   async postComment(pr: PullRequest, body: string) { this.posted.push({ pr: pr.id, body }); }
   async reply(pr: PullRequest, c: Comment, body: string) { this.replies.push({ pr: pr.id, id: c.id, body }); }
+  async resolveThread(pr: PullRequest, c: Comment) { this.resolved.push({ pr: pr.id, id: c.id }); }
   async ensureLabel() {}
   async addLabel(pr: PullRequest, l: string) { this.find(pr).labels.push(l); }
   async removeLabel(pr: PullRequest, l: string) { const p = this.find(pr); p.labels = p.labels.filter((x) => x !== l); }
@@ -130,7 +140,7 @@ function setup(name: string, opts: SetupOpts = {}) {
   const cfg: WatchConfig = {
     provider: "github", label: LABEL, start: opts.start ?? "label", authors: [], stopCommand: "@steward stop", startCommand: "@steward start",
     includeDrafts: false, handleExistingComments: true, maxRunsPerPr: 3, logTailLines: 50,
-    trust: "any", trustedUsers: [], includeBots: true, extraAllowedTools: [], ownerInstructions: [],
+    trust: "any", trustedUsers: [], includeBots: true, resolveThreads: true, extraAllowedTools: [], ownerInstructions: [],
   };
   const ctx: Ctx = {
     workdir, agent: createAgent(agentCfg), state: new State(join(workdir, "state.json")), dryRun: false,
@@ -208,7 +218,8 @@ function pushToFeature(origin: string, name: string) {
   writeFileSync(join(tmp, `${name}.txt`), "new work\n");
   sh(tmp, "add", ".");
   sh(tmp, "commit", "-q", "-m", "more work");
-  sh(tmp, "push", "-q", "origin", "feature");
+  // ALLOW_PUSH gets past rejectPushes(): this is someone else pushing, not the steward.
+  execFileSync("git", ["push", "-q", "origin", "feature"], { cwd: tmp, env: { ...process.env, ALLOW_PUSH: "1" } });
 }
 
 test("auto mode leaves pre-existing PRs alone until their next push; stop releases them for good", async () => {
@@ -507,4 +518,103 @@ test("removing the label mid-run cancels the run, like the real PR Steward", asy
   }
   assert.equal(head(origin), before);
   assert.equal(provider.posted.length, 0);
+});
+
+test("resolves the review thread only after a pushed fix the agent says addresses it", async () => {
+  // Fixed and pushed: resolved.
+  const a = setup("resolve-fixed");
+  a.provider.pr1.comments = [review("inline:1")];
+  await a.poll();
+  assert.deepEqual(a.provider.resolved, [{ pr: "1", id: "inline:1" }]);
+
+  // The agent replied but says its change doesn't fully address the comment: left open.
+  const b = setup("resolve-not-fixed");
+  b.provider.pr1.comments = [review("inline:1")];
+  process.env.FAKE_AGENT_NOT_FIXED = "1";
+  try {
+    await b.poll();
+  } finally {
+    delete process.env.FAKE_AGENT_NOT_FIXED;
+  }
+  assert.equal(b.provider.replies.length, 1);
+  assert.deepEqual(b.provider.resolved, []);
+
+  // Turned off in config: replies, never resolves.
+  const c = setup("resolve-off");
+  c.watches[0].cfg.resolveThreads = false;
+  c.provider.pr1.comments = [review("inline:1")];
+  await c.poll();
+  assert.equal(c.provider.replies.length, 1);
+  assert.deepEqual(c.provider.resolved, []);
+});
+
+/** Reject the steward's pushes, like branch protection would (pushToFeature still gets through). */
+function rejectPushes(origin: string) {
+  writeFileSync(join(origin, "hooks", "pre-receive"), "#!/bin/sh\n[ -n \"$ALLOW_PUSH\" ] && exit 0\necho rejected >&2\nexit 1\n", { mode: 0o755 });
+}
+
+test("nothing is resolved when the push fails", async () => {
+  const { origin, provider, ctx, watches } = setup("resolve-push-fails");
+  provider.pr1.comments = [review("inline:1")];
+  rejectPushes(origin);
+  await tick(ctx, watches);
+  await ctx.runner.idle();
+  assert.equal(provider.replies.length, 1);
+  assert.deepEqual(provider.resolved, []);
+});
+
+test("failing checks are read until acted on, then not again until the next push", async () => {
+  const { origin, provider, poll } = setup("checks-once");
+  provider.pr1.checks = [{ name: "unit", state: "failed", url: "" }];
+  rejectPushes(origin); // the head stays put, so later polls see the same commit
+  await poll();
+  assert.equal(provider.checksReads, 1);
+  await poll();
+  await poll();
+  assert.equal(provider.checksReads, 1, "already acted on for this commit");
+
+  pushToFeature(origin, "checks-once");
+  await poll();
+  assert.equal(provider.checksReads, 2, "a new push gets a fresh look");
+});
+
+test("a temporary outage is logged once as a warning and the next poll recovers", async () => {
+  const { provider, poll } = setup("outage");
+  provider.pr1.comments = [review("inline:1")];
+  provider.listError = new ProviderError("Fake GET pullrequests -> 503", true, 503);
+  const mark = recentLines().length;
+  await poll();
+  await poll();
+  const lines = recentLines().slice(mark).filter((l) => l.msg.includes("listing PRs failed"));
+  assert.equal(lines.length, 1, "the same failure is not repeated every poll");
+  assert.equal(lines[0].level, "WARN");
+  assert.match(lines[0].msg, /will retry next poll/);
+
+  provider.listError = null;
+  await poll();
+  assert.equal(provider.replies.length, 1, "work resumes once the platform is back");
+
+  // A permanent problem is an error, logged again once it changes.
+  provider.listError = new ProviderError("Fake GET pullrequests -> 401 (sign in again)", false, 401);
+  const mark2 = recentLines().length;
+  await poll();
+  const errs = recentLines().slice(mark2).filter((l) => l.msg.includes("listing PRs failed"));
+  assert.equal(errs.length, 1);
+  assert.equal(errs[0].level, "ERROR");
+});
+
+test("providers without a repo-wide comment feed scan for start commands less often", async () => {
+  const { provider, poll } = setup("start-throttle");
+  provider.pr1.labels = [];
+  provider.startScanSeconds = 300;
+  await poll();
+  await poll();
+  await poll();
+  assert.equal(provider.commentScans, 1, "scanned once, then waits out the interval");
+
+  const fast = setup("start-every-poll");
+  fast.provider.pr1.labels = [];
+  await fast.poll();
+  await fast.poll();
+  assert.equal(fast.provider.commentScans, 2);
 });

@@ -46,6 +46,9 @@ handle_existing_comments = true
 max_runs_per_pr = 6
 log_tail_lines = 300
 include_bots = true               # act on review-bot findings (bugs/lint only)
+# Resolve a review thread after pushing a change that fully addresses it. Threads it
+# only replies to (questions, design-level asks, skipped nits) stay open.
+resolve_threads = true
 trusted_users = []
 
 # Repos to watch. You can also add, remove and toggle repos on the settings page;

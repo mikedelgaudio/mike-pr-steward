@@ -1,5 +1,5 @@
 import { run } from "../exec.js";
-import type { Check, Comment, Provider, PullRequest } from "../types.js";
+import { isTransientStatus, ProviderError, type Check, type Comment, type Provider, type PullRequest } from "../types.js";
 import type { WatchConfig } from "../config.js";
 import { gitHeaderEnv } from "./github.js";
 
@@ -8,6 +8,7 @@ const ADO_RESOURCE = "499b84ac-1321-427f-aa17-267ca6975798";
 /** Policy type id for "Build" (build validation) policies. */
 const BUILD_POLICY_TYPE = "0609b952-1397-4640-95ec-e00a01b2c241";
 const API = "7.1";
+const PAGE = 100;
 const OPEN_THREAD_STATUSES = new Set(["active", "pending", "unknown", undefined as any]);
 
 const stripRef = (r: string) => String(r ?? "").replace(/^refs\/heads\//, "");
@@ -101,13 +102,19 @@ export function mapAdoPr(p: any, labels: string[], webBase: string, repo: string
 }
 
 export class AzureDevOpsProvider implements Provider {
+  /** Longest any single request may take before it's abandoned and retried next poll. */
+  static requestTimeoutMs = 30_000;
   readonly id: string;
   readonly marker = "[//]: # (mike-pr-steward)";
+  /** Finding start commands means reading every open PR's threads, so do it every 5 minutes. */
+  readonly startScanSeconds = 300;
   private me: string | null = null;
   private orgUrl: string;
   private project: string;
   private repo: string;
   private token: { header: string; expires: number } | null = null;
+  /** Set when Azure DevOps rate-limits us; no requests go out before this time. */
+  private backoffUntil = 0;
   private repoInfo: any = null;
 
   constructor(private cfg: WatchConfig) {
@@ -126,12 +133,15 @@ export class AzureDevOpsProvider implements Provider {
     if (this.token && Date.now() < this.token.expires) return this.token.header;
     if (this.cfg.auth === "pat") {
       const pat = process.env[this.cfg.patEnv ?? "AZURE_DEVOPS_PAT"];
-      if (!pat) throw new Error(`Azure DevOps: env var ${this.cfg.patEnv} is not set`);
+      if (!pat) throw new ProviderError(`Azure DevOps: env var ${this.cfg.patEnv} is not set`, false);
       this.token = { header: `Basic ${Buffer.from(`:${pat}`).toString("base64")}`, expires: Infinity };
     } else {
       const r = await run("az", [
         "account", "get-access-token", "--resource", ADO_RESOURCE, "--query", "accessToken", "-o", "tsv",
-      ], { timeoutMs: 60_000 });
+      ], { timeoutMs: 60_000, check: false });
+      if (r.code !== 0 || !r.stdout.trim()) {
+        throw new ProviderError(`Azure DevOps: couldn't get a token from az (run \`az login\`): ${r.stderr.trim().slice(-300)}`, false);
+      }
       // Entra tokens last ~60-90 min; refresh well before that.
       this.token = { header: `Bearer ${r.stdout.trim()}`, expires: Date.now() + 40 * 60_000 };
     }
@@ -142,24 +152,73 @@ export class AzureDevOpsProvider implements Provider {
     path: string,
     init: { method?: string; body?: unknown; text?: boolean; preview?: boolean; orgLevel?: boolean } = {},
   ): Promise<any> {
+    return this.request(path, init);
+  }
+
+  private async request(
+    path: string,
+    init: { method?: string; body?: unknown; text?: boolean; preview?: boolean; orgLevel?: boolean },
+    retriedAuth = false,
+  ): Promise<any> {
+    const method = init.method ?? "GET";
+    const what = `Azure DevOps ${method} ${path.split("?")[0]}`;
+    const wait = this.backoffUntil - Date.now();
+    if (wait > 0) throw new ProviderError(`${what}: rate limited, retrying in ${Math.ceil(wait / 1000)}s`, true, 429);
+
     const sep = path.includes("?") ? "&" : "?";
     const version = init.preview ? `${API}-preview.1` : API;
     const base = init.orgLevel ? this.orgUrl : this.webBase;
     const url = `${base}/_apis/${path}${sep}api-version=${version}`;
-    const res = await fetch(url, {
-      method: init.method ?? "GET",
-      headers: {
-        Authorization: await this.authHeader(),
-        Accept: init.text ? "text/plain" : "application/json",
-        ...(init.body ? { "Content-Type": "application/json" } : {}),
-      },
-      body: init.body ? JSON.stringify(init.body) : undefined,
-    });
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method,
+        headers: {
+          Authorization: await this.authHeader(),
+          Accept: init.text ? "text/plain" : "application/json",
+          ...(init.body ? { "Content-Type": "application/json" } : {}),
+        },
+        body: init.body ? JSON.stringify(init.body) : undefined,
+        signal: AbortSignal.timeout(AzureDevOpsProvider.requestTimeoutMs),
+      });
+    } catch (e) {
+      if (e instanceof ProviderError) throw e;
+      const err = e as Error;
+      const reason = err.name === "TimeoutError" ? `no response after ${AzureDevOpsProvider.requestTimeoutMs / 1000}s` : err.message;
+      throw new ProviderError(`${what}: ${reason}`, true);
+    }
+
+    // Azure DevOps asks clients to slow down with Retry-After (on 429, and sometimes 503).
+    const retryAfter = Number(res.headers.get("retry-after"));
+    if (retryAfter > 0 && (res.status === 429 || res.status === 503)) {
+      this.backoffUntil = Date.now() + Math.min(retryAfter, 3600) * 1000;
+    }
+    if (res.status === 401 && !retriedAuth && this.cfg.auth !== "pat") {
+      // The cached az token may have been revoked or expired early: get a fresh one once.
+      this.token = null;
+      return this.request(path, init, true);
+    }
     if (!res.ok) {
-      throw new Error(`Azure DevOps ${init.method ?? "GET"} ${path} -> ${res.status} ${(await res.text()).slice(0, 500)}`);
+      const detail = (await res.text()).slice(0, 300);
+      const hint =
+        res.status === 401 ? " (sign in again with `az login`, or check the PAT)" :
+        res.status === 403 ? " (this account lacks access)" :
+        res.status === 404 ? " (check organization, project and repo names)" : "";
+      throw new ProviderError(`${what} -> ${res.status}${hint} ${detail}`.trim(), isTransientStatus(res.status), res.status);
     }
     if (res.status === 204) return null;
     return init.text ? res.text() : res.json();
+  }
+
+  /** GET a list endpoint and follow $skip paging until a short page comes back. */
+  private async list(path: string): Promise<any[]> {
+    const sep = path.includes("?") ? "&" : "?";
+    const out: any[] = [];
+    for (let skip = 0; ; skip += PAGE) {
+      const page = (await this.api(`${path}${sep}$top=${PAGE}&$skip=${skip}`))?.value ?? [];
+      out.push(...page);
+      if (page.length < PAGE || skip >= 5000) return out;
+    }
   }
 
   private repoPath(rest = ""): string {
@@ -167,9 +226,8 @@ export class AzureDevOpsProvider implements Provider {
   }
 
   async listOpen(onlyLabel?: string): Promise<PullRequest[]> {
-    const data = await this.api(this.repoPath("/pullrequests?searchCriteria.status=active&$top=200"));
     const out: PullRequest[] = [];
-    for (const p of data.value ?? []) {
+    for (const p of await this.list(this.repoPath("/pullrequests?searchCriteria.status=active"))) {
       let labels: string[] | undefined = p.labels?.filter((l: any) => l.active !== false).map((l: any) => l.name);
       if (!labels) {
         const l = await this.api(this.repoPath(`/pullrequests/${p.pullRequestId}/labels`));
@@ -225,7 +283,27 @@ export class AzureDevOpsProvider implements Provider {
       const e = await this.api(`policy/evaluations?artifactId=${encodeURIComponent(artifact)}`, { preview: true });
       evals = e.value ?? [];
     }
-    return [...mapStatuses(statuses.value), ...mapEvaluations(evals, this.webBase)];
+    const builds = mapEvaluations(evals, this.webBase);
+    // A failed build-validation result can outlive the push it ran on when the policy
+    // doesn't rebuild on every push. Don't hand the agent logs for code it has replaced.
+    const current: Check[] = [];
+    for (const c of builds) {
+      if (c.state === "failed" && c.logRef && (await this.builtOtherCommit(c.logRef, pr.headSha))) continue;
+      current.push(c);
+    }
+    return [...mapStatuses(statuses.value), ...current];
+  }
+
+  /** Did this PR build run on a commit other than `headSha`? Unknown counts as no. */
+  private async builtOtherCommit(buildId: string, headSha: string): Promise<boolean> {
+    try {
+      const b = await this.api(`build/builds/${buildId}`);
+      const built = String(b?.triggerInfo?.["pr.sourceSha"] ?? "");
+      return !!built && !!headSha && built.toLowerCase() !== headSha.toLowerCase();
+    } catch (e) {
+      if (e instanceof ProviderError && e.transient) throw e;
+      return false;
+    }
   }
 
   async failedLogs(_pr: PullRequest, failing: Check[], tail: number): Promise<Record<string, string>> {
@@ -290,6 +368,12 @@ export class AzureDevOpsProvider implements Provider {
       method: "POST",
       body: { content: `${body}\n\n${this.marker}`, parentCommentId: ref.commentId, commentType: 1 },
     });
+  }
+
+  async resolveThread(pr: PullRequest, c: Comment): Promise<void> {
+    const ref = c.ref as { threadId: number };
+    // Thread status 2 = "fixed" (shown as Resolved).
+    await this.api(this.repoPath(`/pullrequests/${pr.id}/threads/${ref.threadId}`), { method: "PATCH", body: { status: 2 } });
   }
 
   async cloneUrl(): Promise<string> {

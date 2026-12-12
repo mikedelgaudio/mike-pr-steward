@@ -13,7 +13,8 @@ export const KICKOFF_PROMPT =
 
 export interface AgentResult {
   summary: string;
-  replies: { id: string; body: string }[];
+  /** `fixed`: the agent changed code that fully addresses this comment. */
+  replies: { id: string; body: string; fixed?: boolean }[];
 }
 
 export interface AgentConfig {
@@ -79,8 +80,9 @@ export function buildTask(opts: {
     "When finished, end your reply with exactly one fenced JSON block:",
     "```json",
     '{"summary": "<1-3 sentences: what you did and why>",',
-    ' "replies": [{"id": "<comment id exactly as given>", "body": "<reply>"}]}',
+    ' "replies": [{"id": "<comment id exactly as given>", "body": "<reply>", "fixed": <true|false>}]}',
     "```",
+    'Set "fixed" to true only when your committed change fully addresses that comment; otherwise false.',
     "",
   ];
   const owner = opts.ownerInstructions ?? [];
@@ -141,7 +143,7 @@ export function parseResult(text: string): AgentResult {
           replies: Array.isArray(data.replies)
             ? data.replies
                 .filter((r: any) => r && r.id != null && r.body)
-                .map((r: any) => ({ id: String(r.id), body: String(r.body) }))
+                .map((r: any) => ({ id: String(r.id), body: String(r.body), ...(r.fixed === true ? { fixed: true } : {}) }))
             : [],
         };
       }

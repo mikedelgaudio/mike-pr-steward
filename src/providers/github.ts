@@ -1,13 +1,30 @@
-import { run } from "../exec.js";
-import type { Check, Comment, Provider, PullRequest } from "../types.js";
+import { CommandError, run } from "../exec.js";
+import { ProviderError, type Check, type Comment, type Provider, type PullRequest } from "../types.js";
 import type { WatchConfig } from "../config.js";
 
 const FAIL_CONCLUSIONS = new Set(["FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"]);
 const PR_FIELDS =
   "number,title,url,headRefName,baseRefName,headRefOid,isDraft,isCrossRepository,mergeable,statusCheckRollup,labels,author";
 
+const TRANSIENT_GH = /HTTP (408|429|5\d\d)|rate limit|timed out|timeout|connection (reset|refused)|EOF|TLS handshake|i\/o|could not resolve host|no such host|network is unreachable/i;
+/** After GitHub rate-limits us, no `gh` calls go out before this time. */
+let backoffUntil = 0;
+
 async function gh(args: string[], check = true) {
-  return run("gh", args, { check, timeoutMs: 180_000 });
+  const what = `gh ${args.slice(0, 2).join(" ")}`;
+  const wait = backoffUntil - Date.now();
+  if (wait > 0) throw new ProviderError(`${what}: GitHub rate limit, retrying in ${Math.ceil(wait / 1000)}s`, true, 429);
+  try {
+    return await run("gh", args, { check, timeoutMs: 60_000 });
+  } catch (e) {
+    if (!(e instanceof CommandError)) throw e;
+    const err = e.result.stderr.trim();
+    if (/rate limit/i.test(err)) backoffUntil = Date.now() + 120_000;
+    const hint =
+      /HTTP 401|authentication|gh auth login/i.test(err) ? " (sign in again with `gh auth login`)" :
+      /HTTP 404|Could not resolve to a Repository/i.test(err) ? " (check the repo name and that this account can see it)" : "";
+    throw new ProviderError(`${what} failed${hint}: ${err.slice(-500)}`, TRANSIENT_GH.test(err) || /timed out after/.test(err));
+  }
 }
 
 async function ghJson<T>(args: string[]): Promise<T> {
@@ -78,7 +95,7 @@ export class GitHubProvider implements Provider {
   }
 
   async listOpen(onlyLabel?: string): Promise<PullRequest[]> {
-    const args = ["pr", "list", "--repo", this.repo, "--state", "open", "--limit", "200", "--json", PR_FIELDS];
+    const args = ["pr", "list", "--repo", this.repo, "--state", "open", "--limit", "1000", "--json", PR_FIELDS];
     if (onlyLabel) args.push("--label", onlyLabel);
     return ((await ghJson<any[]>(args)) ?? []).map(mapPr);
   }
@@ -209,6 +226,25 @@ export class GitHubProvider implements Provider {
     } else {
       await this.postComment(pr, `@${c.user} ${body}`);
     }
+  }
+
+  async resolveThread(pr: PullRequest, c: Comment): Promise<void> {
+    const ref = c.ref as { kind: string; id: number; inReplyTo: number | null };
+    if (ref.kind !== "inline") return; // only inline review comments live in resolvable threads
+    const root = ref.inReplyTo ?? ref.id;
+    const [owner, name] = this.repo.split("/");
+    const query = `query($owner: String!, $name: String!, $num: Int!, $endCursor: String) {
+      repository(owner: $owner, name: $name) { pullRequest(number: $num) {
+        reviewThreads(first: 100, after: $endCursor) {
+          pageInfo { hasNextPage endCursor }
+          nodes { id isResolved comments(first: 1) { nodes { databaseId } } }
+        } } } }`;
+    const out = (await gh([
+      "api", "graphql", "--paginate", "-f", `query=${query}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `num=${pr.id}`,
+      "--jq", `.data.repository.pullRequest.reviewThreads.nodes[] | select(.comments.nodes[0].databaseId == ${Number(root)} and (.isResolved | not)) | .id`,
+    ])).stdout.trim().split(/\r?\n/)[0];
+    if (!out) return; // already resolved, or the thread is gone
+    await gh(["api", "graphql", "-f", "query=mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { id } } }", "-F", `id=${out}`]);
   }
 
   async ensureLabel(label: string): Promise<void> {

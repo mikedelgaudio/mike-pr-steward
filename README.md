@@ -1,6 +1,6 @@
 # mike-pr-steward
 
-A self-hosted version of [Claude Code's PR Steward](https://code.claude.com/docs/en/pr-steward). It runs on your own machine, watches labeled pull requests on GitHub or Azure DevOps, and uses Claude Code or GitHub Copilot CLI to fix failing checks, resolve merge conflicts, and address review comments. It pushes fixes as you and comments what it did. It never approves, merges, or force-pushes.
+A self-hosted version of [Claude Code's PR Steward](https://code.claude.com/docs/en/pr-steward). It runs on your own machine, watches labeled pull requests on GitHub or Azure DevOps, and uses Claude Code or GitHub Copilot CLI to fix failing checks, resolve merge conflicts, and address review comments. It pushes fixes as you, replies to each comment, and resolves the threads its fixes address. It never approves, merges, or force-pushes.
 
 ![Settings page](docs/settings-page.png)
 

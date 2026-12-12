@@ -30,6 +30,8 @@ export interface WatchConfig {
   trust: "write" | "any" | "list";
   trustedUsers: string[];
   includeBots: boolean;
+  /** Resolve a review thread once a pushed change fixed what it asked for. */
+  resolveThreads: boolean;
   extraAllowedTools: string[];
   /** Steward-side instructions for this repo (global ones are added by the settings layer). */
   ownerInstructions: InstructionSource[];
@@ -136,6 +138,7 @@ export function buildWatch(w: Raw, d: Raw, where: string, baseDir = process.cwd(
     trust: pick(w.trust, d.trust, provider === "github" ? "write" : "any"),
     trustedUsers: pick(w.trusted_users, d.trusted_users, []),
     includeBots: pick(w.include_bots, d.include_bots, true),
+    resolveThreads: pick(w.resolve_threads, d.resolve_threads, true),
     extraAllowedTools: w.extra_allowed_tools ?? [],
     ownerInstructions: instructionSources(w, "This repo", baseDir),
     repo: w.repo,

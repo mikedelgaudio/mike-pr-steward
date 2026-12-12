@@ -50,7 +50,7 @@ if (process.env.FAKE_AGENT_SLEEP_AFTER_COMMIT_MS) {
 
 const body = {
   summary: "Applied the requested change.",
-  replies: commentId ? [{ id: commentId, body: "Done." }] : [],
+  replies: commentId ? [{ id: commentId, body: "Done.", fixed: !process.env.FAKE_AGENT_NOT_FIXED }] : [],
 };
 const text = `All done.\n\n\`\`\`json\n${JSON.stringify(body)}\n\`\`\`\n`;
 if (isClaude) {

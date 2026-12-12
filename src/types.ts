@@ -54,6 +54,11 @@ export interface Provider {
   readonly id: string;
   /** Hidden marker appended to everything the steward posts. */
   readonly marker: string;
+  /**
+   * Minimum seconds between start-command scans. Set by providers that have to read
+   * each open PR's comments to find them (no repo-wide comment feed).
+   */
+  readonly startScanSeconds?: number;
 
   /** Open PRs. With onlyLabel set, providers may filter server-side. */
   listOpen(onlyLabel?: string): Promise<PullRequest[]>;
@@ -70,6 +75,8 @@ export interface Provider {
 
   postComment(pr: PullRequest, body: string): Promise<void>;
   reply(pr: PullRequest, c: Comment, body: string): Promise<void>;
+  /** Mark the review thread containing this comment resolved. Comments outside a thread are left alone. */
+  resolveThread(pr: PullRequest, c: Comment): Promise<void>;
   ensureLabel(label: string): Promise<void>;
   addLabel(pr: PullRequest, label: string): Promise<void>;
   removeLabel(pr: PullRequest, label: string): Promise<void>;
@@ -78,3 +85,18 @@ export interface Provider {
   /** Extra env vars for git network operations (clone/fetch/push), e.g. auth headers. */
   gitEnv(): Promise<Record<string, string>>;
 }
+
+/**
+ * A failed call to the platform. `transient` errors (timeouts, rate limits, 5xx,
+ * network drops) are retried on the next poll; the rest (bad token, no access,
+ * wrong repo) need the owner to fix something.
+ */
+export class ProviderError extends Error {
+  constructor(message: string, readonly transient: boolean, readonly status?: number) {
+    super(message);
+    this.name = "ProviderError";
+  }
+}
+
+/** HTTP statuses worth retrying on the next poll. */
+export const isTransientStatus = (status: number) => status === 408 || status === 429 || status >= 500;
