@@ -18,9 +18,15 @@ export interface PullRequest {
   /** Stable author id used for the `authors = ["@me"]` filter. */
   authorId: string;
   authorIsBot: boolean;
+  /** A reviewer asked for changes (GitHub) or rejected / is waiting for the author (Azure DevOps). */
+  changesRequested: boolean;
+  /** Auto-merge (GitHub) or auto-complete (Azure DevOps) is already on. */
+  autoMerge: boolean;
   /** Provider-specific payload. */
   raw: unknown;
 }
+
+export type MergeMethod = "squash" | "merge" | "rebase";
 
 export type CheckState = "pending" | "failed" | "passed";
 
@@ -77,6 +83,12 @@ export interface Provider {
   reply(pr: PullRequest, c: Comment, body: string): Promise<void>;
   /** Mark the review thread containing this comment resolved. Comments outside a thread are left alone. */
   resolveThread(pr: PullRequest, c: Comment): Promise<void>;
+  /**
+   * Turn on auto-merge so the platform merges once its own requirements (required
+   * reviews, checks, merge queue) are met. Refuses if the head has moved past `pr.headSha`.
+   */
+  enableAutoMerge(pr: PullRequest, method: MergeMethod): Promise<void>;
+  disableAutoMerge(pr: PullRequest): Promise<void>;
   ensureLabel(label: string): Promise<void>;
   addLabel(pr: PullRequest, label: string): Promise<void>;
   removeLabel(pr: PullRequest, label: string): Promise<void>;

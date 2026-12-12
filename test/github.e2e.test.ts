@@ -1,0 +1,67 @@
+// End-to-end tests for the GitHub provider's auto-merge calls, against a fake `gh` on
+// PATH that records its arguments.
+//
+// Ways it can fail that these tests cover:
+// - Auto-merge is turned on without pinning the head commit, so a later push could merge
+//   unchecked, or with the wrong merge method.
+// - Turning it off doesn't use the auto-merge switch (and merges or closes instead).
+// - A changes-requested review or an existing auto-merge isn't noticed.
+
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import { after, before, test } from "node:test";
+import type { WatchConfig } from "../src/config.js";
+import { GitHubProvider } from "../src/providers/github.js";
+import type { PullRequest } from "../src/types.js";
+
+let dir: string;
+let argsFile: string;
+let oldPath: string | undefined;
+
+before(() => {
+  dir = mkdtempSync(join(tmpdir(), "steward-gh-"));
+  argsFile = join(dir, "args.jsonl");
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  const list = [
+    { number: 1, title: "a", url: "u", headRefName: "f", baseRefName: "main", headRefOid: "abc", reviewDecision: "CHANGES_REQUESTED", autoMergeRequest: null },
+    { number: 2, title: "b", url: "u", headRefName: "g", baseRefName: "main", headRefOid: "def", reviewDecision: "APPROVED", autoMergeRequest: { mergeMethod: "SQUASH" } },
+  ];
+  const script =
+    `const fs=require("fs");const a=process.argv.slice(2);fs.appendFileSync(${JSON.stringify(argsFile)},JSON.stringify(a)+"\\n");` +
+    `if(a[0]==="pr"&&a[1]==="list")console.log(${JSON.stringify(JSON.stringify(list))});`;
+  writeFileSync(join(bin, "gh-fake.cjs"), script);
+  writeFileSync(join(bin, "gh"), `#!/bin/sh\nexec "${process.execPath}" "${join(bin, "gh-fake.cjs")}" "$@"\n`, { mode: 0o755 });
+  writeFileSync(join(bin, "gh.cmd"), `@"${process.execPath}" "${join(bin, "gh-fake.cjs")}" %*\r\n`);
+  oldPath = process.env.PATH;
+  process.env.PATH = `${bin}${delimiter}${oldPath}`;
+});
+
+after(() => {
+  process.env.PATH = oldPath;
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const calls = () => readFileSync(argsFile, "utf8").trim().split("\n").map((l) => JSON.parse(l) as string[]);
+const provider = () => new GitHubProvider({ provider: "github", repo: "me/app" } as WatchConfig);
+
+test("auto-merge is pinned to the checked commit and uses the configured method; off uses --disable-auto", async () => {
+  writeFileSync(argsFile, "");
+  const pr = { id: "7", headSha: "abc123" } as PullRequest;
+  await provider().enableAutoMerge(pr, "rebase");
+  await provider().disableAutoMerge(pr);
+  assert.deepEqual(calls(), [
+    ["pr", "merge", "7", "--repo", "me/app", "--auto", "--rebase", "--match-head-commit", "abc123"],
+    ["pr", "merge", "7", "--repo", "me/app", "--disable-auto"],
+  ]);
+});
+
+test("changes-requested reviews and existing auto-merge are read from the PR list", async () => {
+  writeFileSync(argsFile, "");
+  const prs = await provider().listOpen();
+  assert.deepEqual(prs.map((p) => [p.id, p.changesRequested, p.autoMerge]), [["1", true, false], ["2", false, true]]);
+  const listArgs = calls()[0];
+  assert.match(listArgs[listArgs.indexOf("--json") + 1], /reviewDecision,autoMergeRequest/);
+});

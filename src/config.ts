@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parse } from "smol-toml";
 import type { AgentConfig } from "./agent.js";
+import type { MergeMethod } from "./types.js";
 
 /** Instructions from the person running the steward: inline text or a file (re-read every run). */
 export interface InstructionSource {
@@ -32,6 +33,9 @@ export interface WatchConfig {
   includeBots: boolean;
   /** Resolve a review thread once a pushed change fixed what it asked for. */
   resolveThreads: boolean;
+  /** Turn on the platform's auto-merge once a PR is green with nothing left to address. Off by default. */
+  autoMerge: boolean;
+  mergeMethod: MergeMethod;
   extraAllowedTools: string[];
   /** Steward-side instructions for this repo (global ones are added by the settings layer). */
   ownerInstructions: InstructionSource[];
@@ -139,6 +143,8 @@ export function buildWatch(w: Raw, d: Raw, where: string, baseDir = process.cwd(
     trustedUsers: pick(w.trusted_users, d.trusted_users, []),
     includeBots: pick(w.include_bots, d.include_bots, true),
     resolveThreads: pick(w.resolve_threads, d.resolve_threads, true),
+    autoMerge: pick(w.auto_merge, d.auto_merge, false),
+    mergeMethod: pick(w.merge_method, d.merge_method, "squash"),
     extraAllowedTools: w.extra_allowed_tools ?? [],
     ownerInstructions: instructionSources(w, "This repo", baseDir),
     repo: w.repo,
@@ -148,6 +154,9 @@ export function buildWatch(w: Raw, d: Raw, where: string, baseDir = process.cwd(
     patEnv: w.pat_env ?? "AZURE_DEVOPS_PAT",
   };
   if (!out.repo) throw new Error(`config: ${where}.repo is required`);
+  if (!["squash", "merge", "rebase"].includes(out.mergeMethod)) {
+    throw new Error(`config: ${where}.merge_method must be "squash", "merge" or "rebase"`);
+  }
   if (out.start !== "auto" && out.start !== "label") throw new Error(`config: ${where}.start must be "auto" or "label"`);
   if (provider === "azure-devops" && (!out.organization || !out.project)) {
     throw new Error(`config: ${where} needs organization and project for azure-devops`);

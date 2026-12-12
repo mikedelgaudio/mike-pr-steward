@@ -1,10 +1,10 @@
 import { CommandError, run } from "../exec.js";
-import { ProviderError, type Check, type Comment, type Provider, type PullRequest } from "../types.js";
+import { ProviderError, type Check, type Comment, type MergeMethod, type Provider, type PullRequest } from "../types.js";
 import type { WatchConfig } from "../config.js";
 
 const FAIL_CONCLUSIONS = new Set(["FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"]);
 const PR_FIELDS =
-  "number,title,url,headRefName,baseRefName,headRefOid,isDraft,isCrossRepository,mergeable,statusCheckRollup,labels,author";
+  "number,title,url,headRefName,baseRefName,headRefOid,isDraft,isCrossRepository,mergeable,statusCheckRollup,labels,author,reviewDecision,autoMergeRequest";
 
 const TRANSIENT_GH = /HTTP (408|429|5\d\d)|rate limit|timed out|timeout|connection (reset|refused)|EOF|TLS handshake|i\/o|could not resolve host|no such host|network is unreachable/i;
 /** After GitHub rate-limits us, no `gh` calls go out before this time. */
@@ -78,6 +78,8 @@ export function mapPr(p: any): PullRequest {
     author: login,
     authorId: login,
     authorIsBot: !!p.author?.is_bot || login.endsWith("[bot]"),
+    changesRequested: p.reviewDecision === "CHANGES_REQUESTED",
+    autoMerge: !!p.autoMergeRequest,
     raw: p,
   };
 }
@@ -245,6 +247,16 @@ export class GitHubProvider implements Provider {
     ])).stdout.trim().split(/\r?\n/)[0];
     if (!out) return; // already resolved, or the thread is gone
     await gh(["api", "graphql", "-f", "query=mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { id } } }", "-F", `id=${out}`]);
+  }
+
+  async enableAutoMerge(pr: PullRequest, method: MergeMethod): Promise<void> {
+    // --match-head-commit: GitHub refuses if anyone pushed after the commit we checked.
+    // If nothing is left to wait for, gh merges right away instead.
+    await gh(["pr", "merge", pr.id, "--repo", this.repo, "--auto", `--${method}`, "--match-head-commit", pr.headSha]);
+  }
+
+  async disableAutoMerge(pr: PullRequest): Promise<void> {
+    await gh(["pr", "merge", pr.id, "--repo", this.repo, "--disable-auto"]);
   }
 
   async ensureLabel(label: string): Promise<void> {

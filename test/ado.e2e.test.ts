@@ -12,6 +12,8 @@
 //   must not be sent to fix code that has been replaced. A build that can't be matched
 //   to a commit still counts, so real failures aren't dropped.
 // - Resolving a thread must change only that thread, to the Resolved ("fixed") status.
+// - Auto-complete is set for a commit nobody checked (pushed after the check), under the
+//   wrong identity or merge strategy, or a rejecting / waiting reviewer goes unnoticed.
 
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -196,4 +198,46 @@ test("resolving marks just that thread Resolved", async () => {
   const c = { id: "77:1", ref: { threadId: 77, commentId: 1 } } as unknown as Comment;
   await provider().resolveThread(pr, c);
   assert.deepEqual(hits.map((h) => [h.method, h.path, h.body]), [["PATCH", `${P}/pullrequests/1/threads/77`, { status: 2 }]]);
+});
+
+test("auto-complete is set as the signed-in user with the chosen strategy, and refused if the head moved", async () => {
+  routes.set("GET /org/_apis/connectionData", () => ({ json: { authenticatedUser: { id: "me-id" } } }));
+  routes.set(`GET ${P}/pullrequests/1`, () => ({ json: adoPr(1) }));
+  routes.set(`PATCH ${P}/pullrequests/1`, () => ({ json: {} }));
+  const pr = { id: "1", headSha: HEAD } as PullRequest;
+  const p = provider();
+  await p.enableAutoMerge(pr, "merge");
+  const patch = hits.find((h) => h.method === "PATCH")!;
+  assert.deepEqual(patch.body, {
+    autoCompleteSetBy: { id: "me-id" },
+    completionOptions: { mergeStrategy: "noFastForward", deleteSourceBranch: false },
+  });
+
+  hits = [];
+  await rejects(p.enableAutoMerge({ id: "1", headSha: OLD } as PullRequest, "squash"), (e) => {
+    assert.equal(e.transient, false);
+    assert.match(e.message, /pushed to since it was checked/);
+  });
+  assert.ok(!hits.some((h) => h.method === "PATCH"), "nothing set for a commit that wasn't checked");
+
+  hits = [];
+  await p.disableAutoMerge(pr);
+  assert.deepEqual(hits.map((h) => [h.method, h.body]), [["PATCH", { autoCompleteSetBy: { id: "00000000-0000-0000-0000-000000000000" } }]]);
+});
+
+test("reviewer votes and existing auto-complete are read from the PR", async () => {
+  routes.set(`GET ${P}/pullrequests`, () => ({
+    json: {
+      value: [
+        { ...adoPr(1), reviewers: [{ vote: 10 }, { vote: -5 }] },
+        { ...adoPr(2), reviewers: [{ vote: -10 }] },
+        { ...adoPr(3), reviewers: [{ vote: 5 }, { vote: 0 }], autoCompleteSetBy: { id: "someone" } },
+        { ...adoPr(4), autoCompleteSetBy: { id: "00000000-0000-0000-0000-000000000000" } },
+      ],
+    },
+  }));
+  const prs = await provider().listOpen();
+  assert.deepEqual(prs.map((p) => [p.id, p.changesRequested, p.autoMerge]), [
+    ["1", true, false], ["2", true, false], ["3", false, true], ["4", false, false],
+  ]);
 });

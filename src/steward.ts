@@ -173,6 +173,50 @@ async function eligibleForAuto(provider: Provider, cfg: WatchConfig, pr: PullReq
   return provider.authorCanWrite(pr);
 }
 
+/**
+ * Turn on the platform's auto-merge for a PR that is green with nothing left to do.
+ * Tried once per commit, so a refusal isn't repeated every poll and a person who turns
+ * it off isn't overridden until the next push.
+ */
+async function maybeAutoMerge(ctx: Ctx, w: Watch, pr: PullRequest, key: string): Promise<void> {
+  const { provider, cfg } = w;
+  const st = ctx.state.pr(key);
+  const mark = `${pr.headSha}:automerge`;
+  if (pr.autoMerge || pr.isDraft || pr.changesRequested || pr.conflicting !== false || st.attempted.includes(mark)) return;
+  st.attempted.push(mark);
+  if (ctx.dryRun) {
+    log.info(`${key}: would turn on auto-merge (${cfg.mergeMethod})`);
+    return;
+  }
+  try {
+    await provider.enableAutoMerge(pr, cfg.mergeMethod);
+  } catch (e) {
+    log.warn(`${key}: couldn't turn on auto-merge: ${(e as Error).message}`);
+    return;
+  }
+  st.autoMerged = true;
+  log.info(`${key}: auto-merge on (${cfg.mergeMethod})`);
+  await provider.postComment(
+    pr,
+    `Checks pass and nothing is left to address, so I turned on auto-merge (${cfg.mergeMethod}). ` +
+      `It merges once the branch's required reviews and checks are met. Comment \`${cfg.stopCommand}\` to turn it off.`,
+  );
+}
+
+/** Turn off auto-merge, but only if the steward was the one who turned it on. */
+async function undoAutoMerge(ctx: Ctx, provider: Provider, pr: PullRequest, key: string, why: string): Promise<void> {
+  const st = ctx.state.peek(key);
+  if (!st?.autoMerged) return;
+  st.autoMerged = false;
+  if (ctx.dryRun) return;
+  try {
+    await provider.disableAutoMerge(pr);
+    log.info(`${key}: auto-merge off (${why})`);
+  } catch (e) {
+    log.warn(`${key}: couldn't turn off auto-merge: ${(e as Error).message}`);
+  }
+}
+
 export interface Plan {
   key: string;
   failing: Check[];
@@ -195,6 +239,7 @@ export async function assessPr(ctx: Ctx, w: Watch, pr: PullRequest): Promise<Pla
   const stopper = fresh.find((c) => !c.isBot && mentions(c.body, cfg.stopCommand));
   if (stopper) {
     log.info(`${key}: stop requested by @${stopper.user}`);
+    await undoAutoMerge(ctx, provider, pr, key, "stopped");
     if (!ctx.dryRun) {
       await provider.removeLabel(pr, cfg.label);
       await provider.reply(pr, stopper, "Stopped. I won't push to this PR again unless it's started again.");
@@ -217,8 +262,17 @@ export async function assessPr(ctx: Ctx, w: Watch, pr: PullRequest): Promise<Pla
   const doChecks = failing.length > 0 && pending.length === 0 && !checksDone;
   const doConflict = pr.conflicting === true && !st.attempted.includes(`${sha}:conflict`);
 
+  // Someone (or GitHub, after a push) turned it off: it's no longer ours to undo.
+  if (st.autoMerged && !pr.autoMerge) st.autoMerged = false;
+  // Never leave auto-merge on while something still needs fixing.
+  if (failing.length || pr.conflicting === true || comments.length || pr.changesRequested) {
+    await undoAutoMerge(ctx, provider, pr, key, "the PR needs work again");
+  }
+
   if (!doChecks && !doConflict && comments.length === 0) {
     st.seen = allIds;
+    // Green means every check was read for this commit and all passed.
+    if (cfg.autoMerge && !checksDone && !failing.length && !pending.length) await maybeAutoMerge(ctx, w, pr, key);
     return "idle";
   }
 
@@ -512,6 +566,12 @@ export async function tick(ctx: Ctx, watches: Watch[]): Promise<void> {
       void ctx.runner.cancel(j.key).then(() => removeWorktree(ctx, provider.id, prIdOf(j.key)).catch(() => {}));
     }
 
+    // Label removed while the PR is still open: the owner stepped in, so hand merging back.
+    for (const p of prs) {
+      const k = keyOf(p);
+      if (!watched.has(k)) await undoAutoMerge(ctx, provider, p, k, "label removed");
+    }
+
     for (const k of ctx.state.reconcile(provider.id, watched, open)) {
       log.info(`${k}: no longer watched`);
       if (!ctx.runner.isBusy(k)) await removeWorktree(ctx, provider.id, prIdOf(k)).catch(() => {});
@@ -530,6 +590,7 @@ export async function stopWatching(ctx: Ctx, watches: Watch[], key: string, opts
   const prId = key.slice(w.provider.id.length + 1);
   // Signal right away (the run checks before pushing), but don't block on its cleanup.
   const cancelling = ctx.runner.cancel(key);
+  await undoAutoMerge(ctx, w.provider, { id: prId } as PullRequest, key, "stopped from the settings page");
   if (!ctx.dryRun) {
     // Providers only need the id to remove a label.
     await w.provider.removeLabel({ id: prId } as PullRequest, w.cfg.label);

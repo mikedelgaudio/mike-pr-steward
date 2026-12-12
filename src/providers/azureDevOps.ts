@@ -1,5 +1,5 @@
 import { run } from "../exec.js";
-import { isTransientStatus, ProviderError, type Check, type Comment, type Provider, type PullRequest } from "../types.js";
+import { isTransientStatus, ProviderError, type Check, type Comment, type MergeMethod, type Provider, type PullRequest } from "../types.js";
 import type { WatchConfig } from "../config.js";
 import { gitHeaderEnv } from "./github.js";
 
@@ -10,6 +10,11 @@ const BUILD_POLICY_TYPE = "0609b952-1397-4640-95ec-e00a01b2c241";
 const API = "7.1";
 const PAGE = 100;
 const OPEN_THREAD_STATUSES = new Set(["active", "pending", "unknown", undefined as any]);
+
+const NO_ONE = "00000000-0000-0000-0000-000000000000";
+/** Reviewer votes: -10 rejected, -5 waiting for author. */
+const BLOCKING_VOTES = new Set([-10, -5]);
+const MERGE_STRATEGY: Record<MergeMethod, string> = { squash: "squash", merge: "noFastForward", rebase: "rebase" };
 
 const stripRef = (r: string) => String(r ?? "").replace(/^refs\/heads\//, "");
 
@@ -97,6 +102,8 @@ export function mapAdoPr(p: any, labels: string[], webBase: string, repo: string
     author: p.createdBy?.uniqueName ?? display,
     authorId: p.createdBy?.id ?? "",
     authorIsBot: /build service|project collection build/i.test(display),
+    changesRequested: (p.reviewers ?? []).some((r: any) => BLOCKING_VOTES.has(Number(r.vote))),
+    autoMerge: !!p.autoCompleteSetBy?.id && p.autoCompleteSetBy.id !== NO_ONE,
     raw: p,
   };
 }
@@ -374,6 +381,26 @@ export class AzureDevOpsProvider implements Provider {
     const ref = c.ref as { threadId: number };
     // Thread status 2 = "fixed" (shown as Resolved).
     await this.api(this.repoPath(`/pullrequests/${pr.id}/threads/${ref.threadId}`), { method: "PATCH", body: { status: 2 } });
+  }
+
+  async enableAutoMerge(pr: PullRequest, method: MergeMethod): Promise<void> {
+    // Auto-complete has no head-commit guard, so check the head right before setting it.
+    const cur = await this.api(this.repoPath(`/pullrequests/${pr.id}`));
+    const sha = String(cur?.lastMergeSourceCommit?.commitId ?? "");
+    if (sha && pr.headSha && sha.toLowerCase() !== pr.headSha.toLowerCase()) {
+      throw new ProviderError("Azure DevOps: the PR was pushed to since it was checked; not turning on auto-complete", false);
+    }
+    await this.api(this.repoPath(`/pullrequests/${pr.id}`), {
+      method: "PATCH",
+      body: {
+        autoCompleteSetBy: { id: await this.currentUserId() },
+        completionOptions: { mergeStrategy: MERGE_STRATEGY[method], deleteSourceBranch: false },
+      },
+    });
+  }
+
+  async disableAutoMerge(pr: PullRequest): Promise<void> {
+    await this.api(this.repoPath(`/pullrequests/${pr.id}`), { method: "PATCH", body: { autoCompleteSetBy: { id: NO_ONE } } });
   }
 
   async cloneUrl(): Promise<string> {

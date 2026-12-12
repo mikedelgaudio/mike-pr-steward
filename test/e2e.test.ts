@@ -33,6 +33,9 @@ interface FakePr {
   comments: Comment[];
   checks: Check[];
   conflicting: boolean | null;
+  draft?: boolean;
+  changesRequested?: boolean;
+  autoMerge?: boolean;
 }
 
 class FakeProvider implements Provider {
@@ -41,6 +44,9 @@ class FakeProvider implements Provider {
   posted: { pr: string; body: string }[] = [];
   replies: { pr: string; id: string; body: string }[] = [];
   resolved: { pr: string; id: string }[] = [];
+  autoMergeCalls: { pr: string; on: boolean; method?: string; sha?: string }[] = [];
+  /** Thrown by enableAutoMerge (simulates a repo that doesn't allow auto-merge). */
+  autoMergeError: Error | null = null;
   checksReads = 0;
   commentScans = 0;
   /** Thrown by the next listOpen calls (simulates outages and rate limits). */
@@ -63,8 +69,9 @@ class FakeProvider implements Provider {
       .map((p) => ({
         id: p.id, title: `PR ${p.id}`, url: `http://x/${p.id}`, headBranch: p.branch, baseBranch: "main",
         headSha: sh(this.origin, "rev-parse", `refs/heads/${p.branch}`),
-        isDraft: false, isFork: false, conflicting: p.conflicting, labels: [...p.labels],
+        isDraft: !!p.draft, isFork: false, conflicting: p.conflicting, labels: [...p.labels],
         author: "mike", authorId: "mike", authorIsBot: false, raw: {},
+        changesRequested: !!p.changesRequested, autoMerge: !!p.autoMerge,
       }));
   }
   async isOpen(pr: PullRequest) { return !this.find(pr).closed; }
@@ -83,6 +90,17 @@ class FakeProvider implements Provider {
   async postComment(pr: PullRequest, body: string) { this.posted.push({ pr: pr.id, body }); }
   async reply(pr: PullRequest, c: Comment, body: string) { this.replies.push({ pr: pr.id, id: c.id, body }); }
   async resolveThread(pr: PullRequest, c: Comment) { this.resolved.push({ pr: pr.id, id: c.id }); }
+  async enableAutoMerge(pr: PullRequest, method: string) {
+    this.autoMergeCalls.push({ pr: pr.id, on: true, method, sha: pr.headSha });
+    if (this.autoMergeError) throw this.autoMergeError;
+    // Like GitHub's --match-head-commit: refuse if the branch moved past what was checked.
+    if (pr.headSha !== sh(this.origin, "rev-parse", `refs/heads/${this.find(pr).branch}`)) throw new Error("head moved");
+    this.find(pr).autoMerge = true;
+  }
+  async disableAutoMerge(pr: PullRequest) {
+    this.autoMergeCalls.push({ pr: pr.id, on: false });
+    this.find(pr).autoMerge = false;
+  }
   async ensureLabel() {}
   async addLabel(pr: PullRequest, l: string) { this.find(pr).labels.push(l); }
   async removeLabel(pr: PullRequest, l: string) { const p = this.find(pr); p.labels = p.labels.filter((x) => x !== l); }
@@ -126,6 +144,7 @@ interface SetupOpts {
   start?: "auto" | "label";
   branches?: string[];
   maxParallel?: number;
+  autoMerge?: boolean;
 }
 
 function setup(name: string, opts: SetupOpts = {}) {
@@ -141,6 +160,7 @@ function setup(name: string, opts: SetupOpts = {}) {
     provider: "github", label: LABEL, start: opts.start ?? "label", authors: [], stopCommand: "@steward stop", startCommand: "@steward start",
     includeDrafts: false, handleExistingComments: true, maxRunsPerPr: 3, logTailLines: 50,
     trust: "any", trustedUsers: [], includeBots: true, resolveThreads: true, extraAllowedTools: [], ownerInstructions: [],
+    autoMerge: opts.autoMerge ?? false, mergeMethod: "squash",
   };
   const ctx: Ctx = {
     workdir, agent: createAgent(agentCfg), state: new State(join(workdir, "state.json")), dryRun: false,
@@ -617,4 +637,167 @@ test("providers without a repo-wide comment feed scan for start commands less of
   await fast.poll();
   await fast.poll();
   assert.equal(fast.provider.commentScans, 2);
+});
+
+// ---- auto-merge ------------------------------------------------------------
+//
+// Ways auto-merge could go wrong, written before the code:
+//  1. It turns on while the setting is off.
+//  2. It turns on before the PR is ready: checks pending or failing, conflicts (or
+//     mergeability still unknown), a draft, changes requested, unanswered review
+//     comments, or the agent still working on the PR.
+//  3. It is turned on again every poll, spamming the API and the PR with comments.
+//  4. Turning it on fails (repo doesn't allow it, no permission, wrong merge method)
+//     and the failure repeats every poll or breaks the rest of the poll.
+//  5. It stays on after the steward finds new work (a failing check, a conflict, a
+//     review comment, changes requested), so a PR could merge mid-fix.
+//  6. It stays on after the owner stops the steward (stop comment, settings page,
+//     or removing the label).
+//  7. It turns off auto-merge that a person turned on, or turns it back on after a
+//     person turned it off.
+//  8. A dry run turns it on.
+//  9. The merge goes through on a different commit than the one that was checked.
+
+const green = (p: FakePr) => { p.checks = [{ name: "unit", state: "passed", url: "" }]; };
+const ons = (p: FakeProvider) => p.autoMergeCalls.filter((c) => c.on);
+const offs = (p: FakeProvider) => p.autoMergeCalls.filter((c) => !c.on);
+const stopComment = (id: string): Comment => ({ id, kind: "discussion", user: "alice", isBot: false, body: "@steward stop", ref: {} });
+
+test("auto-merge is off unless configured, and waits until the PR is fully green", async () => {
+  const off = setup("am-off");
+  green(off.provider.pr1);
+  await off.poll();
+  assert.deepEqual(off.provider.autoMergeCalls, [], "(1) setting off: never turned on");
+
+  const { origin, provider, poll } = setup("am-ready", { autoMerge: true });
+  const p = provider.pr1;
+  const blockers: [string, () => void, () => void][] = [
+    ["checks pending", () => (p.checks = [{ name: "unit", state: "pending", url: "" }]), () => green(p)],
+    ["mergeability unknown", () => (p.conflicting = null), () => (p.conflicting = false)],
+    ["draft", () => (p.draft = true), () => (p.draft = false)],
+    ["changes requested", () => (p.changesRequested = true), () => (p.changesRequested = false)],
+  ];
+  green(p);
+  for (const [what, block, unblock] of blockers) {
+    block();
+    await poll();
+    assert.deepEqual(ons(provider), [], `(2) not turned on while ${what}`);
+    unblock();
+  }
+
+  await poll();
+  assert.deepEqual(ons(provider), [{ pr: "1", on: true, method: "squash", sha: head(origin) }]);
+  assert.equal(provider.posted.length, 1);
+  assert.match(provider.posted[0].body, /turned on auto-merge \(squash\)/);
+
+  await poll();
+  await poll();
+  assert.equal(ons(provider).length, 1, "(3) turned on once, not every poll");
+  assert.equal(provider.posted.length, 1);
+});
+
+test("auto-merge waits for the agent's fix, then turns on for the new commit", async () => {
+  const { origin, provider, poll } = setup("am-after-fix", { autoMerge: true });
+  green(provider.pr1);
+  provider.pr1.comments = [review("inline:1")];
+  const before = head(origin);
+  await poll();
+  assert.notEqual(head(origin), before, "the agent pushed a fix");
+  assert.deepEqual(ons(provider), [], "(2) not while there was a review comment to address");
+
+  await poll();
+  assert.deepEqual(ons(provider).map((c) => c.sha), [head(origin)], "(9) turned on for the commit that was checked");
+});
+
+test("a refused auto-merge is logged once and not retried until the next push, and the poll carries on", async () => {
+  const { origin, provider, poll } = setup("am-refused", { autoMerge: true, branches: ["feature", "other"] });
+  green(provider.pr1);
+  provider.autoMergeError = new ProviderError("Auto merge is not allowed for this repository", false);
+  provider.prs[1].comments = [review("inline:9")];
+  const mark = recentLines().length;
+  await poll();
+  await poll();
+  await poll();
+  assert.equal(ons(provider).filter((c) => c.pr === "1").length, 1, "(4) tried once for this commit");
+  const warns = recentLines().slice(mark).filter((l) => l.msg.startsWith("fake:repo#1:") && l.msg.includes("couldn't turn on auto-merge"));
+  assert.equal(warns.length, 1);
+  assert.equal(warns[0].level, "WARN");
+  assert.equal(provider.posted.filter((c) => c.pr === "1").length, 0, "no 'turned on' comment after a refusal");
+  assert.equal(provider.replies.filter((r) => r.pr === "2").length, 1, "(4) the other PR was still handled");
+
+  provider.autoMergeError = null;
+  pushToFeature(origin, "am-refused");
+  await poll();
+  assert.equal(ons(provider).filter((c) => c.pr === "1").length, 2, "a new push gets a fresh try");
+  assert.equal(provider.pr1.autoMerge, true);
+});
+
+test("new work turns the steward's auto-merge off; a person's auto-merge choices are left alone", async () => {
+  const { provider, poll } = setup("am-new-work", { autoMerge: true });
+  const p = provider.pr1;
+  green(p);
+  await poll();
+  assert.equal(p.autoMerge, true);
+
+  p.changesRequested = true;
+  await poll();
+  assert.equal(offs(provider).length, 1, "(5) turned off when changes were requested");
+  assert.equal(p.autoMerge, false);
+
+  // A person turns it on themselves; the steward doesn't own it, so leaves it alone.
+  p.autoMerge = true;
+  await poll();
+  assert.equal(offs(provider).length, 1, "(7) a person's auto-merge is not turned off");
+
+  // A person turns it off again after the steward turned it on: don't fight them.
+  const second = setup("am-person-off", { autoMerge: true });
+  green(second.provider.pr1);
+  await second.poll();
+  second.provider.pr1.autoMerge = false;
+  await second.poll();
+  await second.poll();
+  assert.equal(ons(second.provider).length, 1, "(7) not turned back on for the same commit");
+
+  // Failing checks on the steward's auto-merge also turn it off.
+  const third = setup("am-failing", { autoMerge: true });
+  green(third.provider.pr1);
+  await third.poll();
+  rejectPushes(third.origin);
+  third.provider.pr1.checks = [{ name: "unit", state: "failed", url: "" }];
+  await third.poll();
+  assert.equal(offs(third.provider).length, 1, "(5) turned off when a check failed");
+});
+
+test("stopping the steward turns its auto-merge off: stop comment, settings page, or removing the label", async () => {
+  const a = setup("am-stop-comment", { autoMerge: true });
+  green(a.provider.pr1);
+  await a.poll();
+  a.provider.pr1.comments = [stopComment("discussion:1")];
+  await a.poll();
+  assert.equal(offs(a.provider).length, 1, "(6) stop comment");
+
+  const b = setup("am-stop-page", { autoMerge: true });
+  green(b.provider.pr1);
+  await b.poll();
+  await stopWatching(b.ctx, b.watches, "fake:repo#1", { wait: true });
+  assert.equal(offs(b.provider).length, 1, "(6) settings page");
+
+  const c = setup("am-unlabel", { autoMerge: true });
+  green(c.provider.pr1);
+  await c.poll();
+  c.provider.pr1.labels = [];
+  await c.poll();
+  assert.equal(offs(c.provider).length, 1, "(6) label removed");
+  await c.poll();
+  assert.equal(offs(c.provider).length, 1, "only once");
+});
+
+test("a dry run never turns auto-merge on", async () => {
+  const { provider, ctx, poll } = setup("am-dry", { autoMerge: true });
+  ctx.dryRun = true;
+  green(provider.pr1);
+  const mark = recentLines().length;
+  await poll();
+  assert.deepEqual(provider.autoMergeCalls, [], "(8)");
+  assert.ok(recentLines().slice(mark).some((l) => l.msg.includes("would turn on auto-merge (squash)")));
 });

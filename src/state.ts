@@ -1,12 +1,14 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 
 export interface PrState {
-  /** "<sha>:checks" / "<sha>:conflict" keys already attempted. */
+  /** "<sha>:checks" / "<sha>:conflict" / "<sha>:automerge" keys already attempted. */
   attempted: string[];
   /** Comment ids already seen; null until the PR is first observed. */
   seen: string[] | null;
   runs: number;
   gaveUp: boolean;
+  /** The steward turned auto-merge on and hasn't turned it off (never set for a person's auto-merge). */
+  autoMerged?: boolean;
 }
 
 /** An open PR that existed before auto mode first ran, and what it looked like then. */
@@ -43,6 +45,11 @@ export class State {
 
   pr(key: string): PrState {
     return (this.data.prs[key] ??= { attempted: [], seen: null, runs: 0, gaveUp: false });
+  }
+
+  /** This PR's state if it has any, without creating it. */
+  peek(key: string): PrState | undefined {
+    return this.data.prs[key];
   }
 
   isReleased(key: string): boolean {
