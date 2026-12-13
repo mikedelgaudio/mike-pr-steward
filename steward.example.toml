@@ -41,11 +41,25 @@ authors = ["@me"]
 # A trusted comment containing these starts or stops the steward on a PR.
 start_command = "@steward start"    # "" turns start-by-comment off
 stop_command = "@steward stop"
+# A trusted comment starting with this steers the steward on that PR, e.g.
+# "@steward only fix the lint failures". It applies to every later run on the PR and
+# ranks above your instructions and the repo's.
+mention = "@steward"
 include_drafts = false
 handle_existing_comments = true
-max_runs_per_pr = 6
+# It keeps fixing until the PR is green. It stops (and says so) when the same checks
+# still fail after this many of its fixes in a row; a comment from a person restarts it.
+stuck_after = 3
+max_runs_per_pr = 0               # optional hard cap on agent runs per PR; 0 = none
+# What it works on. Each can also be switched per repo on the settings page.
+fix_ci = true
+rerun_flaky = true                # re-run failures the agent calls flaky, once per commit
+fix_conflicts = true
+regenerate_lockfiles = true       # npm, pnpm, yarn, Cargo, Go: regenerated, never hand-merged
+address_comments = true           # review comments from people
+reply_to_comments = true
 log_tail_lines = 300
-include_bots = true               # act on review-bot findings (bugs/lint only)
+include_bots = true               # act on review bot findings (bugs/lint only)
 # Resolve a review thread after pushing a change that fully addresses it. Threads it
 # only replies to (questions, design-level asks, skipped nits) stay open.
 resolve_threads = true

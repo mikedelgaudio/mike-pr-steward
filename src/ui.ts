@@ -3,7 +3,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import { recentLines } from "./log.js";
 import type { Runner } from "./runner.js";
-import type { SettingsStore } from "./settings.js";
+import { WORK_SWITCHES, type SettingsStore } from "./settings.js";
 import type { State } from "./state.js";
 import { PAGE } from "./uiPage.js";
 
@@ -121,6 +121,7 @@ function snapshot(d: UiDeps) {
       label: r.cfg.label,
       instructions: d.settings.data.repos?.[r.id]?.instructions ?? "",
       allowedTools: d.settings.data.repos?.[r.id]?.allowedTools ?? [],
+      work: Object.fromEntries(WORK_SWITCHES.map((k) => [k, r.cfg[k]])),
       /** Instructions and allowed commands that come from the config file (read-only here). */
       fromConfig: {
         instructions: r.cfg.ownerInstructions.filter((i) => i.label.startsWith("This repo") && !i.label.includes("settings page")).map((i) => i.label),

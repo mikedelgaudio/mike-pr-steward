@@ -87,6 +87,8 @@ export const PAGE = String.raw`<!DOCTYPE html>
   .detail-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px 18px; }
   @media (max-width: 720px) { .detail-grid { grid-template-columns: 1fr; } }
   .note { color: var(--muted); font-size: 12px; margin-top: 4px; }
+  .switches { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px 18px; margin: 4px 0 16px; }
+  .switches .sw { display: flex; align-items: center; gap: 10px; font-size: 13px; }
   code { font: 12px var(--mono); background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
   footer { color: var(--muted); font-size: 12px; margin-top: 8px; }
 </style>
@@ -266,6 +268,28 @@ export const PAGE = String.raw`<!DOCTYPE html>
     return state.agent.kind === "claude" ? "Bash(acme:*)" : "shell(acme:*)";
   }
 
+  var WORK = [
+    ["fixCi", "Fix failing checks"],
+    ["rerunFlaky", "Re-run flaky checks once"],
+    ["fixConflicts", "Resolve merge conflicts"],
+    ["regenerateLockfiles", "Regenerate conflicted lockfiles"],
+    ["addressComments", "Address reviewer comments"],
+    ["includeBots", "Act on review bot findings"],
+    ["replyToComments", "Reply to comments"],
+    ["resolveThreads", "Resolve threads it fixed"],
+    ["includeDrafts", "Work on draft PRs"],
+    ["autoMerge", "Turn on auto-merge when green"]
+  ];
+
+  function workSwitches(r) {
+    return el("div", { cls: "switches", role: "group", "aria-label": "What it works on in " + r.id }, WORK.map(function (w) {
+      return el("div", { cls: "sw" }, [switchEl(!!r.work[w[0]], function (v) {
+        var work = {}; work[w[0]] = v;
+        save("/api/repos/update", { id: r.id, work: work }, w[1] + (v ? ": on" : ": off"));
+      }, w[1] + " in " + r.id), el("span", { text: w[1] })]);
+    }));
+  }
+
   function detailRow(r) {
     var instr = el("textarea", { rows: "7", "aria-label": "Instructions for " + r.id,
       placeholder: "Example: This repo builds inside a dev container. Run commands with 'acme dev exec -- <command>', for example 'acme dev exec -- npm test'." });
@@ -281,6 +305,8 @@ export const PAGE = String.raw`<!DOCTYPE html>
     } });
     var cancelBtn = el("button", { type: "button", text: "Close", onclick: function () { openRepo = null; renderRepos(true); } });
     return el("tr", { cls: "detail" }, [el("td", { colspan: "6" }, [
+      el("h3", { cls: "h", text: "What it works on" }),
+      workSwitches(r),
       el("div", { cls: "detail-grid" }, [
         el("label", { cls: "f" }, ["Instructions for this repo",
           el("span", { cls: "h", text: "Setup the agent needs here: how to build, test, or enter the dev environment." }), instr]),

@@ -205,3 +205,16 @@ extra_allowed_tools = ["shell(make:*)"]
   assert.throws(() => s.updateRepo("github:me/app", { allowedTools: "rm -rf /" }), /permission rule/);
   assert.throws(() => s.updateGeneral({ globalInstructions: "x".repeat(20_001) }), /limited/);
 });
+
+test("work switches from the settings page override the config per repo and are validated", () => {
+  const s = store();
+  const cfgOf = () => s.get().repos.find((r) => r.id === "github:me/app")!.cfg;
+  assert.equal(cfgOf().fixCi, true);
+  assert.equal(cfgOf().autoMerge, false);
+  s.updateRepo("github:me/app", { work: { fixCi: false, autoMerge: true } });
+  assert.equal(cfgOf().fixCi, false);
+  assert.equal(cfgOf().autoMerge, true);
+  assert.equal(cfgOf().fixConflicts, true, "untouched switches keep the config value");
+  assert.throws(() => s.updateRepo("github:me/app", { work: { launchMissiles: true } }), /Unknown switch/);
+  assert.throws(() => s.updateRepo("github:me/app", { work: { fixCi: "yes" } }), /on or off/);
+});

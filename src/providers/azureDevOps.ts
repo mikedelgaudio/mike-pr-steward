@@ -399,6 +399,17 @@ export class AzureDevOpsProvider implements Provider {
     });
   }
 
+  async rerunFailed(_pr: PullRequest, failing: Check[]): Promise<string[]> {
+    // Build-validation results carry their build id; retrying the build re-runs its failed jobs.
+    const done: string[] = [];
+    for (const f of failing) {
+      if (!f.logRef) continue;
+      await this.api(`build/builds/${f.logRef}?retry=true`, { method: "PATCH", body: {} });
+      done.push(f.name);
+    }
+    return done;
+  }
+
   async disableAutoMerge(pr: PullRequest): Promise<void> {
     await this.api(this.repoPath(`/pullrequests/${pr.id}`), { method: "PATCH", body: { autoCompleteSetBy: { id: NO_ONE } } });
   }

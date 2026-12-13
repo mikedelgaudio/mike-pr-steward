@@ -25,7 +25,22 @@ export interface WatchConfig {
   startCommand: string;
   includeDrafts: boolean;
   handleExistingComments: boolean;
+  /** Safety cap on agent runs per PR. 0 = no cap: it keeps going until green or stuck. */
   maxRunsPerPr: number;
+  /** Give up when the same checks still fail after this many pushed fixes in a row. */
+  stuckAfter: number;
+  /** A trusted comment starting with this gives the steward instructions for that PR. */
+  mention: string;
+  // What it works on (all on by default).
+  fixCi: boolean;
+  fixConflicts: boolean;
+  /** Review comments from people (bot findings are `includeBots`). */
+  addressComments: boolean;
+  replyToComments: boolean;
+  /** Ask for a re-run, once per commit, of failed jobs the agent says are flaky. */
+  rerunFlaky: boolean;
+  /** Regenerate conflicted lockfiles with the package manager instead of hand-merging them. */
+  regenerateLockfiles: boolean;
   logTailLines: number;
   /** "write" (GitHub only), "any", or "list". */
   trust: "write" | "any" | "list";
@@ -137,7 +152,15 @@ export function buildWatch(w: Raw, d: Raw, where: string, baseDir = process.cwd(
     startCommand: pick(w.start_command, d.start_command, "@steward start"),
     includeDrafts: pick(w.include_drafts, d.include_drafts, false),
     handleExistingComments: pick(w.handle_existing_comments, d.handle_existing_comments, true),
-    maxRunsPerPr: pick(w.max_runs_per_pr, d.max_runs_per_pr, 6),
+    maxRunsPerPr: pick(w.max_runs_per_pr, d.max_runs_per_pr, 0),
+    stuckAfter: pick(w.stuck_after, d.stuck_after, 3),
+    mention: pick(w.mention, d.mention, "@steward"),
+    fixCi: pick(w.fix_ci, d.fix_ci, true),
+    fixConflicts: pick(w.fix_conflicts, d.fix_conflicts, true),
+    addressComments: pick(w.address_comments, d.address_comments, true),
+    replyToComments: pick(w.reply_to_comments, d.reply_to_comments, true),
+    rerunFlaky: pick(w.rerun_flaky, d.rerun_flaky, true),
+    regenerateLockfiles: pick(w.regenerate_lockfiles, d.regenerate_lockfiles, true),
     logTailLines: pick(w.log_tail_lines, d.log_tail_lines, 300),
     trust: pick(w.trust, d.trust, provider === "github" ? "write" : "any"),
     trustedUsers: pick(w.trusted_users, d.trusted_users, []),
@@ -154,6 +177,7 @@ export function buildWatch(w: Raw, d: Raw, where: string, baseDir = process.cwd(
     patEnv: w.pat_env ?? "AZURE_DEVOPS_PAT",
   };
   if (!out.repo) throw new Error(`config: ${where}.repo is required`);
+  if (!Number.isInteger(out.stuckAfter) || out.stuckAfter < 1) throw new Error(`config: ${where}.stuck_after must be 1 or more`);
   if (!["squash", "merge", "rebase"].includes(out.mergeMethod)) {
     throw new Error(`config: ${where}.merge_method must be "squash", "merge" or "rebase"`);
   }

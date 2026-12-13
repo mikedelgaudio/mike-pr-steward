@@ -31,9 +31,14 @@ if (process.env.FAKE_AGENT_SLEEP_MS) await new Promise((r) => setTimeout(r, Numb
 if (process.env.FAKE_AGENT_TIMELINE_FILE) appendFileSync(process.env.FAKE_AGENT_TIMELINE_FILE, `${t0} ${Date.now()}\n`);
 const commentId = /\[id=([^\s\]]+)/.exec(task)?.[1];
 
+if (process.env.FAKE_AGENT_TASK_LOG) appendFileSync(process.env.FAKE_AGENT_TASK_LOG, task + "\n=====\n");
+// Calls the failure flaky: changes nothing and asks for a re-run.
+const flaky = !!process.env.FAKE_AGENT_RERUN;
 const conflictSection = task.split("## Merge conflict")[1]?.split("Resolve every")[0] ?? "";
 const conflicts = [...conflictSection.matchAll(/^- (.+)$/gm)].map((m) => m[1]);
-if (conflicts.length) {
+if (flaky) {
+  // no code change
+} else if (conflicts.length) {
   for (const f of conflicts) writeFileSync(f, "resolved\n");
   execFileSync("git", ["add", ...conflicts]);
   execFileSync("git", ["commit", "--no-edit"]);
@@ -51,6 +56,7 @@ if (process.env.FAKE_AGENT_SLEEP_AFTER_COMMIT_MS) {
 const body = {
   summary: "Applied the requested change.",
   replies: commentId ? [{ id: commentId, body: "Done.", fixed: !process.env.FAKE_AGENT_NOT_FIXED }] : [],
+  ...(flaky ? { rerun: true } : {}),
 };
 const text = `All done.\n\n\`\`\`json\n${JSON.stringify(body)}\n\`\`\`\n`;
 if (isClaude) {

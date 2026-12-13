@@ -255,6 +255,21 @@ export class GitHubProvider implements Provider {
     await gh(["pr", "merge", pr.id, "--repo", this.repo, "--auto", `--${method}`, "--match-head-commit", pr.headSha]);
   }
 
+  async rerunFailed(_pr: PullRequest, failing: Check[]): Promise<string[]> {
+    // Only GitHub Actions runs can be re-run from here; other status checks are left alone.
+    const done: string[] = [];
+    const runs = new Set<string>();
+    for (const f of failing) {
+      if (!f.logRef) continue;
+      if (!runs.has(f.logRef)) {
+        runs.add(f.logRef);
+        await gh(["run", "rerun", f.logRef, "--failed", "--repo", this.repo]);
+      }
+      done.push(f.name);
+    }
+    return done;
+  }
+
   async disableAutoMerge(pr: PullRequest): Promise<void> {
     await gh(["pr", "merge", pr.id, "--repo", this.repo, "--disable-auto"]);
   }

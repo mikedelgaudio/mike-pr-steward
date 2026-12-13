@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { buildTask, TASK_FILE, type Agent, type AgentResult } from "./agent.js";
+import { isLockfile, regenerate } from "./lockfiles.js";
 import type { WatchConfig } from "./config.js";
 import { run } from "./exec.js";
 import { log } from "./log.js";
@@ -27,6 +28,10 @@ const git = (args: string[], cwd: string, env: Record<string, string> = {}, chec
 
 const hasLabel = (pr: PullRequest, label: string) => pr.labels.some((l) => l.toLowerCase() === label.toLowerCase());
 const mentions = (body: string, phrase: string) => !!phrase && body.toLowerCase().includes(phrase.toLowerCase());
+/** "@steward ..." at the very start of a comment. */
+const addressedTo = (body: string, mention: string) => !!mention && body.trim().toLowerCase().startsWith(mention.toLowerCase());
+/** Identifies a set of failing checks, to notice the same ones failing fix after fix. */
+const failSig = (failing: Check[]) => [...new Set(failing.map((f) => f.name))].sort().join("|");
 const safe = (s: string) => s.replace(/[^A-Za-z0-9._-]+/g, "__");
 
 /** Last error logged per scope, so a problem that persists across polls is logged once, not every minute. */
@@ -124,7 +129,14 @@ export function readOwnerInstructions(sources: WatchConfig["ownerInstructions"],
   return out;
 }
 
-const INSTRUCTION_FILE = /^(AGENTS\.md|CLAUDE\.md|\.github\/copilot-instructions\.md|\.github\/instructions\/[^/]+\.instructions\.md)$/;
+/**
+ * Repo instruction files, read from the default branch. Includes the files Claude Code's
+ * PR Steward reads (its steward skill, .claude/CLAUDE.md, .claude/rules/), so one file
+ * steers both.
+ */
+const INSTRUCTION_FILE =
+  /^(AGENTS\.md|CLAUDE\.md|\.claude\/CLAUDE\.md|\.claude\/rules\/.+\.md|\.claude\/skills\/steward\/SKILL\.md|\.github\/copilot-instructions\.md|\.github\/instructions\/[^/]+\.instructions\.md)$/;
+const MAX_INSTRUCTION_FILES = 30;
 const MAX_INSTRUCTION_BYTES = 20_000;
 
 /** Read agent instruction files from the default branch, never from the PR branch. */
@@ -133,7 +145,8 @@ export async function readDefaultBranchInstructions(dir: string, fallbackBranch:
   const ref = head.code === 0 && head.stdout.trim() ? head.stdout.trim() : `origin/${fallbackBranch}`;
   const files = (await git(["ls-tree", "-r", "--name-only", ref], dir, {}, false)).stdout
     .split(/\r?\n/)
-    .filter((f) => INSTRUCTION_FILE.test(f));
+    .filter((f) => INSTRUCTION_FILE.test(f))
+    .slice(0, MAX_INSTRUCTION_FILES);
   const out: { path: string; text: string }[] = [];
   for (const path of files) {
     const r = await git(["show", `${ref}:${path}`], dir, {}, false);
@@ -221,12 +234,14 @@ export interface Plan {
   key: string;
   failing: Check[];
   doChecks: boolean;
+  /** These failures already came back after a re-run on this commit. */
+  rerunDone: boolean;
   doConflict: boolean;
   comments: Comment[];
   allIds: string[];
 }
 
-/** Decide whether a labeled PR needs work. Handles stop commands and the run cap. */
+/** Decide whether a labeled PR needs work. Handles stop commands, PR instructions, and giving up when stuck. */
 export async function assessPr(ctx: Ctx, w: Watch, pr: PullRequest): Promise<Plan | "idle" | "stopped"> {
   const { provider, cfg } = w;
   const key = `${provider.id}#${pr.id}`;
@@ -249,22 +264,45 @@ export async function assessPr(ctx: Ctx, w: Watch, pr: PullRequest): Promise<Pla
   }
 
   // Start/stop commands are instructions to the steward, not review feedback.
-  const comments = fresh.filter((c) => !mentions(c.body, cfg.startCommand) && !mentions(c.body, cfg.stopCommand));
-  if (st.gaveUp) return "idle";
+  const notCommands = fresh.filter((c) => !mentions(c.body, cfg.startCommand) && !mentions(c.body, cfg.stopCommand));
+
+  // "@steward <instructions>" from a trusted person: remembered for every later run on
+  // this PR (and handed to the agent now, so it can act and reply).
+  for (const c of notCommands) {
+    if (c.isBot || !addressedTo(c.body, cfg.mention)) continue;
+    const text = c.body.trim().slice(cfg.mention.length).trim().slice(0, 2000);
+    if (!text || st.instructions?.some((i) => i.id === c.id)) continue;
+    (st.instructions ??= []).push({ id: c.id, user: c.user, text });
+    if (st.instructions.length > 20) st.instructions.splice(0, st.instructions.length - 20);
+    log.info(`${key}: instructions from @${c.user}`);
+  }
+  // Switches: which comments it works on. Instructions addressed to it always count.
+  const comments = notCommands.filter((c) => c.isBot || cfg.addressComments || addressedTo(c.body, cfg.mention));
+
+  if (st.gaveUp) {
+    // A person commenting is the signal to try again.
+    if (!notCommands.some((c) => !c.isBot)) return "idle";
+    log.info(`${key}: new comment from a person; trying again`);
+    st.gaveUp = false;
+    st.runs = 0;
+    st.ciStreak = undefined;
+  }
 
   const sha = pr.headSha;
   // Failing checks are only acted on once per commit, so once that's happened there's
-  // no need to read them again until the next push.
+  // no need to read them again until the next push (or a re-run).
   const checksDone = st.attempted.includes(`${sha}:checks`);
   const checks = checksDone ? [] : await provider.checks(pr);
   const failing = checks.filter((c) => c.state === "failed");
   const pending = checks.filter((c) => c.state === "pending");
-  const doChecks = failing.length > 0 && pending.length === 0 && !checksDone;
-  const doConflict = pr.conflicting === true && !st.attempted.includes(`${sha}:conflict`);
+  const green = !checksDone && !failing.length && !pending.length;
+  if (green) st.ciStreak = undefined;
+  const doChecks = cfg.fixCi && failing.length > 0 && pending.length === 0 && !checksDone;
+  const doConflict = cfg.fixConflicts && pr.conflicting === true && !st.attempted.includes(`${sha}:conflict`);
 
   // Someone (or GitHub, after a push) turned it off: it's no longer ours to undo.
   if (st.autoMerged && !pr.autoMerge) st.autoMerged = false;
-  // Never leave auto-merge on while something still needs fixing.
+  // Never leave auto-merge on while something still needs fixing (switched-off work included).
   if (failing.length || pr.conflicting === true || comments.length || pr.changesRequested) {
     await undoAutoMerge(ctx, provider, pr, key, "the PR needs work again");
   }
@@ -272,26 +310,29 @@ export async function assessPr(ctx: Ctx, w: Watch, pr: PullRequest): Promise<Pla
   if (!doChecks && !doConflict && comments.length === 0) {
     st.seen = allIds;
     // Green means every check was read for this commit and all passed.
-    if (cfg.autoMerge && !checksDone && !failing.length && !pending.length) await maybeAutoMerge(ctx, w, pr, key);
+    if (cfg.autoMerge && green) await maybeAutoMerge(ctx, w, pr, key);
     return "idle";
   }
 
-  if (st.runs >= cfg.maxRunsPerPr) {
-    log.warn(`${key}: reached max_runs_per_pr (${cfg.maxRunsPerPr}), pausing`);
-    if (!ctx.dryRun) {
-      await provider.postComment(
-        pr,
-        `mike-pr-steward paused after ${st.runs} runs on this PR. Remove and re-add the \`${cfg.label}\` label to start again.`,
-      );
-    }
+  const giveUp = async (why: string) => {
+    log.warn(`${key}: ${why}; stopping until someone comments`);
+    if (!ctx.dryRun) await provider.postComment(pr, `${why}, so I've stopped. Comment on this PR to have me try again.`);
     st.gaveUp = true;
-    return "idle";
+    return "idle" as const;
+  };
+  // Keep fixing until green, unless the same checks keep failing fix after fix.
+  if (doChecks && st.ciStreak?.sig === failSig(failing) && st.ciStreak.count >= cfg.stuckAfter) {
+    const names = [...new Set(failing.map((f) => `\`${f.name}\``))].join(", ");
+    return giveUp(`${names} still fail${failing.length === 1 ? "s" : ""} after ${st.ciStreak.count} fixes in a row`);
+  }
+  if (cfg.maxRunsPerPr > 0 && st.runs >= cfg.maxRunsPerPr) {
+    return giveUp(`I've reached the limit of ${cfg.maxRunsPerPr} runs on this PR (max_runs_per_pr)`);
   }
 
   log.info(
     `${key}: work: checks=[${doChecks ? failing.map((f) => f.name).join(", ") : ""}] conflict=${doConflict} comments=${comments.length}`,
   );
-  return { key, failing, doChecks, doConflict, comments, allIds };
+  return { key, failing, doChecks, rerunDone: st.attempted.includes(`${sha}:rerun`), doConflict, comments, allIds };
 }
 
 /** Do the planned work in this PR's own worktree. Safe to run alongside other PRs. */
@@ -313,7 +354,7 @@ export async function workPr(
   signal?: AbortSignal,
 ): Promise<void> {
   const { provider, cfg } = w;
-  const { key, failing, doChecks, doConflict, comments } = plan;
+  const { key, failing, doChecks, rerunDone, doConflict, comments } = plan;
   const st = ctx.state.pr(key);
   const sha = pr.headSha;
   const cancelled = async (dir: string) => {
@@ -338,11 +379,22 @@ export async function workPr(
   ctx.state.save();
 
   let conflictFiles: string[] = [];
+  /** Conflicted lockfiles: set to the base branch's version now, regenerated once the merge is done. */
+  const lockfiles: string[] = [];
   if (doConflict) {
     const m = await git(["merge", "--no-edit", `origin/${pr.baseBranch}`], dir, {}, false);
     if (m.code !== 0) {
       conflictFiles = (await git(["diff", "--name-only", "--diff-filter=U"], dir)).stdout.split(/\r?\n/).filter(Boolean);
-      if (!conflictFiles.length) await git(["merge", "--abort"], dir, {}, false);
+      for (const f of cfg.regenerateLockfiles ? conflictFiles.filter(isLockfile) : []) {
+        // In this merge "theirs" is the base branch.
+        if ((await git(["checkout", "--theirs", "--", f], dir, {}, false)).code !== 0) continue;
+        await git(["add", "--", f], dir);
+        lockfiles.push(f);
+      }
+      conflictFiles = conflictFiles.filter((f) => !lockfiles.includes(f));
+      // Only lockfiles conflicted: no agent needed to finish the merge.
+      if (lockfiles.length && !conflictFiles.length) await git(["commit", "--no-edit"], dir);
+      if (!conflictFiles.length && !lockfiles.length) await git(["merge", "--abort"], dir, {}, false);
     }
   }
 
@@ -359,7 +411,11 @@ export async function workPr(
       failing: doChecks ? failing : [],
       logs,
       conflictFiles,
+      lockfiles,
       comments,
+      prInstructions: st.instructions,
+      canRerun: doChecks && cfg.rerunFlaky && !rerunDone,
+      rerunDone: doChecks && rerunDone,
     });
     writeFileSync(join(dir, TASK_FILE), task);
     log.info(`${key}: running ${agent.name}`);
@@ -381,9 +437,30 @@ export async function workPr(
   await git(["reset", "--hard", "HEAD"], dir);
   await git(["clean", "-fd"], dir);
 
+  // Regenerate lockfiles from the merged manifests. If that fails, don't push a lockfile
+  // that doesn't match them.
+  let lockError = "";
+  const merged = lockfiles.length > 0 && (await git(["merge-base", "--is-ancestor", `origin/${pr.baseBranch}`, "HEAD"], dir, {}, false)).code === 0;
+  if (merged) {
+    for (const f of lockfiles) {
+      const err = await regenerate(dir, f);
+      if (err) {
+        lockError = `Merged \`${pr.baseBranch}\` but couldn't regenerate \`${f}\`, so nothing was pushed. ${err}`;
+        break;
+      }
+      await git(["add", "-u", "--", dirname(f)], dir);
+    }
+    if (!lockError && (await git(["diff", "--cached", "--quiet"], dir, {}, false)).code !== 0) {
+      await git(["commit", "-m", `Regenerate ${lockfiles.join(", ")} after merging ${pr.baseBranch}`], dir);
+    }
+    await git(["reset", "--hard", "HEAD"], dir);
+    await git(["clean", "-fd"], dir);
+    if (lockError) log.error(`${key}: ${lockError}`);
+  }
+
   const newHead = (await git(["rev-parse", "HEAD"], dir)).stdout.trim();
   let pushed = false;
-  if (newHead !== sha) {
+  if (newHead !== sha && !lockError) {
     const anc = await git(["merge-base", "--is-ancestor", sha, newHead], dir, {}, false);
     if (anc.code !== 0) {
       log.error(`${key}: history was rewritten, refusing to push`);
@@ -395,16 +472,40 @@ export async function workPr(
     }
   }
 
+  if (pushed && doChecks) {
+    // Same checks failing after each of our fixes means we're going in circles.
+    const sig = failSig(failing);
+    st.ciStreak = st.ciStreak?.sig === sig ? { sig, count: st.ciStreak.count + 1 } : { sig, count: 1 };
+  }
+
+  // The agent says the failures are flaky: re-run them once instead of changing code.
+  let reran: string[] = [];
+  if (doChecks && !pushed && result?.rerun && cfg.rerunFlaky && !rerunDone) {
+    st.attempted.push(`${sha}:rerun`);
+    try {
+      reran = await provider.rerunFailed(pr, failing);
+    } catch (e) {
+      log.warn(`${key}: couldn't re-run the failed checks: ${(e as Error).message}`);
+    }
+    // Look at this commit's checks again once the re-run finishes.
+    if (reran.length) st.attempted = st.attempted.filter((a) => a !== `${sha}:checks`);
+  }
+
   const summary = result?.summary.trim() ?? "";
   if (pushed) {
     const msg = `Pushed \`${newHead.slice(0, 8)}\`.`;
     await provider.postComment(pr, summary ? `${msg}\n\n${summary}` : msg);
+  } else if (reran.length) {
+    const msg = `These look flaky, so I re-ran them once: ${reran.map((n) => `\`${n}\``).join(", ")}.`;
+    await provider.postComment(pr, summary ? `${msg}\n\n${summary}` : msg);
+  } else if (lockError) {
+    await provider.postComment(pr, lockError);
   } else if (summary && (doChecks || doConflict)) {
     await provider.postComment(pr, summary);
   }
 
   const byId = new Map(comments.map((c) => [c.id, c]));
-  for (const r of result?.replies ?? []) {
+  for (const r of cfg.replyToComments ? (result?.replies ?? []) : []) {
     const c = byId.get(r.id); // only reply to comments we actually handed to the agent
     if (!c || !r.body.trim()) continue;
     try {

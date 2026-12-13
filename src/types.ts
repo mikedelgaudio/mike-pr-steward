@@ -88,6 +88,8 @@ export interface Provider {
    * reviews, checks, merge queue) are met. Refuses if the head has moved past `pr.headSha`.
    */
   enableAutoMerge(pr: PullRequest, method: MergeMethod): Promise<void>;
+  /** Re-run these failed checks where the platform allows it. Returns the names re-run. */
+  rerunFailed(pr: PullRequest, failing: Check[]): Promise<string[]>;
   disableAutoMerge(pr: PullRequest): Promise<void>;
   ensureLabel(label: string): Promise<void>;
   addLabel(pr: PullRequest, label: string): Promise<void>;

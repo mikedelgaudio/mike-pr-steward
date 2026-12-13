@@ -12,6 +12,7 @@
 //   must not be sent to fix code that has been replaced. A build that can't be matched
 //   to a commit still counts, so real failures aren't dropped.
 // - Resolving a thread must change only that thread, to the Resolved ("fixed") status.
+// - A flaky re-run retries the wrong build, or tries to retry a status that has no build.
 // - Auto-complete is set for a commit nobody checked (pushed after the check), under the
 //   wrong identity or merge strategy, or a rejecting / waiting reviewer goes unnoticed.
 
@@ -240,4 +241,15 @@ test("reviewer votes and existing auto-complete are read from the PR", async () 
   assert.deepEqual(prs.map((p) => [p.id, p.changesRequested, p.autoMerge]), [
     ["1", true, false], ["2", true, false], ["3", false, true], ["4", false, false],
   ]);
+});
+
+test("re-running flaky build validations retries just those builds", async () => {
+  routes.set("PATCH /org/Proj/_apis/build/builds/11", () => ({ json: {} }));
+  const failing = [
+    { name: "ci", state: "failed", url: "", logRef: "11" },
+    { name: "external status", state: "failed", url: "" },
+  ] as const;
+  const names = await provider().rerunFailed({ id: "1" } as PullRequest, [...failing]);
+  assert.deepEqual(names, ["ci"]);
+  assert.deepEqual(hits.map((h) => [h.method, h.path]), [["PATCH", "/org/Proj/_apis/build/builds/11"]]);
 });

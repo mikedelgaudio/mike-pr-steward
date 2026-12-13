@@ -6,6 +6,7 @@
 //   unchecked, or with the wrong merge method.
 // - Turning it off doesn't use the auto-merge switch (and merges or closes instead).
 // - A changes-requested review or an existing auto-merge isn't noticed.
+// - A flaky re-run re-runs the same workflow run twice, or tries to re-run non-Actions checks.
 
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -64,4 +65,15 @@ test("changes-requested reviews and existing auto-merge are read from the PR lis
   assert.deepEqual(prs.map((p) => [p.id, p.changesRequested, p.autoMerge]), [["1", true, false], ["2", false, true]]);
   const listArgs = calls()[0];
   assert.match(listArgs[listArgs.indexOf("--json") + 1], /reviewDecision,autoMergeRequest/);
+});
+
+test("flaky re-runs ask GitHub to re-run each failed Actions run once", async () => {
+  writeFileSync(argsFile, "");
+  const names = await provider().rerunFailed({ id: "7" } as PullRequest, [
+    { name: "unit", state: "failed", url: "", logRef: "42" },
+    { name: "lint", state: "failed", url: "", logRef: "42" },
+    { name: "external", state: "failed", url: "" },
+  ]);
+  assert.deepEqual(names, ["unit", "lint"]);
+  assert.deepEqual(calls(), [["run", "rerun", "42", "--failed", "--repo", "me/app"]]);
 });

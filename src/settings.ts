@@ -33,9 +33,18 @@ export interface RepoOverride {
   instructions?: string;
   /** Extra allowed commands for this repo, in the agent's rule syntax. */
   allowedTools?: string[];
+  /** Switches changed from the settings page; unset ones come from the config file. */
+  work?: Partial<Record<WorkSwitch, boolean>>;
 }
 
 const MAX_INSTRUCTIONS = 20_000;
+
+/** On/off switches for what the steward works on, settable per repo from the settings page. */
+export const WORK_SWITCHES = [
+  "fixCi", "rerunFlaky", "fixConflicts", "regenerateLockfiles", "addressComments", "includeBots",
+  "replyToComments", "resolveThreads", "includeDrafts", "autoMerge",
+] as const;
+export type WorkSwitch = (typeof WORK_SWITCHES)[number];
 
 export interface EffectiveRepo {
   id: string;
@@ -91,6 +100,7 @@ export function effective(base: Config, ov: Overlay): Effective {
       extraAllowedTools: [...cfg.extraAllowedTools, ...(o.allowedTools ?? [])],
       ownerInstructions: [...global, ...repoInstr],
     };
+    for (const k of WORK_SWITCHES) if (typeof o.work?.[k] === "boolean") merged[k] = o.work[k]!;
     repos.push({ id, cfg: merged, enabled: o.enabled ?? true, source });
   }
 
@@ -182,7 +192,7 @@ export class SettingsStore {
 
   updateRepo(
     id: string,
-    p: { enabled?: unknown; start?: unknown; onlyMine?: unknown; instructions?: unknown; allowedTools?: unknown },
+    p: { enabled?: unknown; start?: unknown; onlyMine?: unknown; instructions?: unknown; allowedTools?: unknown; work?: unknown },
   ): Effective {
     if (!this.get().repos.some((r) => r.id === id)) throw new Error(`Unknown repo ${id}.`);
     const next: Overlay = structuredClone(this.data);
@@ -195,6 +205,14 @@ export class SettingsStore {
     if (p.onlyMine !== undefined) o.onlyMine = !!p.onlyMine;
     if (p.instructions !== undefined) o.instructions = checkInstructions(p.instructions);
     if (p.allowedTools !== undefined) o.allowedTools = checkAllowedTools(p.allowedTools);
+    if (p.work !== undefined) {
+      if (!p.work || typeof p.work !== "object") throw new Error("Switches must be an object.");
+      for (const [k, v] of Object.entries(p.work as Record<string, unknown>)) {
+        if (!(WORK_SWITCHES as readonly string[]).includes(k)) throw new Error(`Unknown switch ${k}.`);
+        if (typeof v !== "boolean") throw new Error(`Switch ${k} must be on or off.`);
+        (o.work ??= {})[k as WorkSwitch] = v;
+      }
+    }
     return this.commit(next);
   }
 

@@ -7,6 +7,10 @@ export interface PrState {
   seen: string[] | null;
   runs: number;
   gaveUp: boolean;
+  /** Failing checks after the steward's last pushed fixes, and how many fixes in a row left them failing. */
+  ciStreak?: { sig: string; count: number };
+  /** "@steward ..." instructions left on this PR, oldest first. They apply to every later run. */
+  instructions?: { id: string; user: string; text: string }[];
   /** The steward turned auto-merge on and hasn't turned it off (never set for a person's auto-merge). */
   autoMerged?: boolean;
 }
