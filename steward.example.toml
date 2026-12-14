@@ -52,6 +52,12 @@ handle_existing_comments = true
 # It keeps fixing until the PR is green. It stops (and says so) when the same checks
 # still fail after this many of its fixes in a row; a comment from a person restarts it.
 stuck_after = 3
+# Read quiet PRs less often. A PR whose list data (head commit, labels, votes, merge
+# status, and on GitHub its last-updated time and check results) hasn't changed for
+# 10 minutes is fully read every 5 minutes, then after an hour every this many seconds.
+# Any change, or checks still running, makes it fast again. On Azure DevOps a new
+# comment on a quiet PR can take up to this long to be seen. 0 = read every PR every poll.
+max_idle_poll_seconds = 900
 max_runs_per_pr = 0               # optional hard cap on agent runs per PR; 0 = none
 # What it works on. Each can also be switched per repo on the settings page.
 fix_ci = true

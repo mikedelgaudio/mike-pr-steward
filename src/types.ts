@@ -22,6 +22,12 @@ export interface PullRequest {
   changesRequested: boolean;
   /** Auto-merge (GitHub) or auto-complete (Azure DevOps) is already on. */
   autoMerge: boolean;
+  /**
+   * Summary of everything the PR list shows about this PR. If it hasn't changed since
+   * the last poll, the PR probably hasn't either, so a quiet PR can be read less often.
+   * Comments aren't always covered (Azure DevOps's list doesn't show them).
+   */
+  fingerprint: string;
   /** Provider-specific payload. */
   raw: unknown;
 }

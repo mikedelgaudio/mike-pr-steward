@@ -30,8 +30,38 @@ const git = (args: string[], cwd: string, env: Record<string, string> = {}, chec
  * Git host backoff, per repo. A failed or timed-out clone/fetch is not retried until
  * this passes, doubling each time, so a slow or throttled host isn't hit every poll.
  */
-export const gitBackoff = { baseMs: 60_000, maxMs: 3_600_000, fetchTimeoutMs: 600_000 };
+export const gitHost = {
+  baseMs: 60_000,
+  maxMs: 3_600_000,
+  fetchTimeoutMs: 600_000,
+  /** Base and default branches are re-fetched when older than this (or for a merge). */
+  baseMaxAgeMs: 300_000,
+};
 const fetchFailures = new Map<string, { count: number; until: number }>();
+/** When each "<repo>:<branch>" was last fetched, so unchanged branches aren't fetched again. */
+const lastFetched = new Map<string, number>();
+
+/**
+ * Adaptive polling. A PR that has been quiet (same fingerprint, no work, no running
+ * checks) for `quietAfterMs` is fully read every `midIntervalMs`; after `slowAfterMs`,
+ * every `max_idle_poll_seconds`. Any change to its fingerprint makes it fast again.
+ */
+export const adaptivePolling = { quietAfterMs: 600_000, slowAfterMs: 3_600_000, midIntervalMs: 300_000 };
+/** Per PR: last fingerprint, when it was last active, when it was last fully read. */
+const activity = new Map<string, { fp: string; activeAt: number; readAt: number }>();
+
+/** Forget fetch times, git backoff and PR activity (a fresh start, as after a restart). */
+export function resetMemory(): void {
+  activity.clear();
+  lastFetched.clear();
+  fetchFailures.clear();
+}
+
+function readIntervalMs(cfg: WatchConfig, quietMs: number): number {
+  const max = cfg.maxIdlePollSeconds * 1000;
+  if (max <= 0 || quietMs < adaptivePolling.quietAfterMs) return 0;
+  return quietMs < adaptivePolling.slowAfterMs ? Math.min(adaptivePolling.midIntervalMs, max) : max;
+}
 
 /** The repo's git host is in backoff: the run is skipped, not failed. */
 class GitBackoff extends Error {}
@@ -83,11 +113,11 @@ async function gitPath(dir: string, name: string): Promise<string> {
  * branch (for instruction files). Never all branches or tags, which on a large monorepo
  * is a huge transfer every run.
  */
-async function syncClone(ctx: Ctx, provider: Provider, pr: PullRequest, main: string, env: Record<string, string>) {
+async function syncClone(ctx: Ctx, provider: Provider, pr: PullRequest, main: string, env: Record<string, string>, freshBase: boolean) {
   if (!existsSync(join(main, ".git"))) {
     mkdirSync(join(ctx.workdir, "repos"), { recursive: true });
     await git(["clone", "--no-checkout", "--single-branch", "--no-tags", await provider.cloneUrl(), main],
-      ctx.workdir, env, true, gitBackoff.fetchTimeoutMs);
+      ctx.workdir, env, true, gitHost.fetchTimeoutMs);
   }
   // The task file lives at each worktree's root; never let it be committed.
   const exclude = join(main, ".git", "info", "exclude");
@@ -97,13 +127,24 @@ async function syncClone(ctx: Ctx, provider: Provider, pr: PullRequest, main: st
 
   const head = await git(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], main, {}, false);
   const def = head.code === 0 ? head.stdout.trim().replace(/^origin\//, "") : "";
-  const branches = [...new Set([pr.headBranch, pr.baseBranch, def].filter(Boolean))];
-  await git(["fetch", "--no-tags", "origin", ...branches.map((b) => `+refs/heads/${b}:refs/remotes/origin/${b}`)],
-    main, env, true, gitBackoff.fetchTimeoutMs);
+  // Skip what's already current: the PR branch if our copy is at the PR's head commit
+  // (a commit id is a fingerprint of the code), other branches if fetched recently.
+  const have = async (b: string) =>
+    (await git(["rev-parse", "--verify", "-q", `refs/remotes/origin/${b}^{commit}`], main, {}, false)).stdout.trim();
+  const need: string[] = [];
+  if (!pr.headSha || (await have(pr.headBranch)) !== pr.headSha) need.push(pr.headBranch);
+  for (const b of new Set([pr.baseBranch, def].filter((x) => x && x !== pr.headBranch))) {
+    const age = Date.now() - (lastFetched.get(`${provider.id}:${b}`) ?? 0);
+    if ((freshBase && b === pr.baseBranch) || age > gitHost.baseMaxAgeMs || !(await have(b))) need.push(b);
+  }
+  if (!need.length) return;
+  await git(["fetch", "--no-tags", "origin", ...need.map((b) => `+refs/heads/${b}:refs/remotes/origin/${b}`)],
+    main, env, true, gitHost.fetchTimeoutMs);
+  for (const b of need) lastFetched.set(`${provider.id}:${b}`, Date.now());
 }
 
 /** Fetch the repo and make sure this PR has a worktree. Fetching is serialized per repo. */
-async function prepareWorktree(ctx: Ctx, provider: Provider, pr: PullRequest): Promise<string> {
+async function prepareWorktree(ctx: Ctx, provider: Provider, pr: PullRequest, freshBase = false): Promise<string> {
   const main = cloneDir(ctx.workdir, provider.id);
   const wt = worktreeDir(ctx.workdir, provider.id, pr.id);
   await ctx.runner.withLock(`repo:${provider.id}`, async () => {
@@ -113,13 +154,13 @@ async function prepareWorktree(ctx: Ctx, provider: Provider, pr: PullRequest): P
     }
     const env = await provider.gitEnv();
     try {
-      await syncClone(ctx, provider, pr, main, env);
+      await syncClone(ctx, provider, pr, main, env, freshBase);
       fetchFailures.delete(provider.id);
     } catch (e) {
       // A branch that's gone is this PR's problem, not the host's.
       if (/couldn't find remote ref/i.test((e as Error).message)) throw e;
       const count = (fetchFailures.get(provider.id)?.count ?? 0) + 1;
-      const wait = Math.min(gitBackoff.baseMs * 2 ** (count - 1), gitBackoff.maxMs);
+      const wait = Math.min(gitHost.baseMs * 2 ** (count - 1), gitHost.maxMs);
       fetchFailures.set(provider.id, { count, until: Date.now() + wait });
       log.warn(`${provider.id}: git clone/fetch failed; not trying again for ${Math.round(wait / 1000)}s: ${(e as Error).message.slice(-500)}`);
       throw new GitBackoff((e as Error).message);
@@ -339,6 +380,7 @@ export async function assessPr(ctx: Ctx, w: Watch, pr: PullRequest): Promise<Pla
   const checks = checksDone ? [] : await provider.checks(pr);
   const failing = checks.filter((c) => c.state === "failed");
   const pending = checks.filter((c) => c.state === "pending");
+  st.checksPending = pending.length > 0;
   const green = !checksDone && !failing.length && !pending.length;
   if (green) st.ciStreak = undefined;
   const doChecks = cfg.fixCi && failing.length > 0 && pending.length === 0 && !checksDone;
@@ -410,7 +452,7 @@ export async function workPr(
 
   let dir: string;
   try {
-    dir = await prepareWorktree(ctx, provider, pr);
+    dir = await prepareWorktree(ctx, provider, pr, doConflict);
   } catch (e) {
     if (!(e instanceof GitBackoff)) throw e;
     log.debug(`${key}: skipped: ${e.message}`);
@@ -519,6 +561,8 @@ export async function workPr(
       // Never force-push: if someone pushed meanwhile, this fails and we retry next poll.
       const p = await git(["push", "origin", `HEAD:refs/heads/${pr.headBranch}`], dir, await provider.gitEnv(), false);
       pushed = p.code === 0;
+      // Our copy of the branch now matches the PR, so the next run needn't fetch it.
+      if (pushed) await git(["update-ref", `refs/remotes/origin/${pr.headBranch}`, newHead], dir, {}, false);
       if (!pushed) log.error(`${key}: push failed: ${p.stderr.trim().slice(-500)}`);
     }
   }
@@ -688,8 +732,17 @@ export async function tick(ctx: Ctx, watches: Watch[]): Promise<void> {
         watched.add(key);
         if (ctx.runner.isBusy(key)) continue; // already being worked on
 
+        // Quiet and unchanged: skip the full read (comments, checks) until it's due.
+        const now = Date.now();
+        const seen = activity.get(key);
+        // Checks still running are always read, so their results are seen promptly.
+        const running = !!ctx.state.peek(key)?.checksPending;
+        if (seen && !running && seen.fp === pr.fingerprint && now - seen.readAt < readIntervalMs(cfg, now - seen.activeAt)) continue;
+
         const plan = await assessPr(ctx, w, pr);
         clearError(key);
+        const active = !seen || seen.fp !== pr.fingerprint || typeof plan === "object";
+        activity.set(key, { fp: pr.fingerprint, activeAt: active ? now : seen.activeAt, readAt: now });
         if (plan === "stopped") watched.delete(key);
         if (typeof plan !== "object" || ctx.dryRun) continue;
 
@@ -726,6 +779,7 @@ export async function tick(ctx: Ctx, watches: Watch[]): Promise<void> {
       if (!watched.has(k)) await undoAutoMerge(ctx, provider, p, k, "label removed");
     }
 
+    for (const k of [...activity.keys()]) if (k.startsWith(provider.id + "#") && !watched.has(k)) activity.delete(k);
     for (const k of ctx.state.reconcile(provider.id, watched, open)) {
       log.info(`${k}: no longer watched`);
       if (!ctx.runner.isBusy(k)) await removeWorktree(ctx, provider.id, prIdOf(k)).catch(() => {});

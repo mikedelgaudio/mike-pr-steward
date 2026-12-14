@@ -12,6 +12,7 @@
 //   must not be sent to fix code that has been replaced. A build that can't be matched
 //   to a commit still counts, so real failures aren't dropped.
 // - Resolving a thread must change only that thread, to the Resolved ("fixed") status.
+// - A PR's fingerprint misses a push, a vote or a label change, or changes when nothing did.
 // - With only my PRs, other people's PRs are still listed (each costing a labels call).
 // - Throttling warnings on successful responses (Retry-After, delayed requests, usage
 //   budget nearly spent) are ignored until requests start failing.
@@ -27,7 +28,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 import type { WatchConfig } from "../src/config.js";
-import { AzureDevOpsProvider } from "../src/providers/azureDevOps.js";
+import { AzureDevOpsProvider, mapAdoPr } from "../src/providers/azureDevOps.js";
 import { ProviderError, type Comment, type PullRequest } from "../src/types.js";
 
 const BUILD_POLICY = "0609b952-1397-4640-95ec-e00a01b2c241";
@@ -293,4 +294,14 @@ test("throttling warnings on successful responses pause requests before they fai
   await p.listOpen();
   await p.listOpen();
   assert.equal(hits.length, 2);
+});
+
+test("the fingerprint moves with pushes, votes, labels and merge status, and only then", () => {
+  const fp = (p: any, labels = ["x"]) => mapAdoPr(p, labels, "w", "app").fingerprint;
+  const p = { ...adoPr(1), reviewers: [{ id: "r1", vote: 0 }] };
+  assert.equal(fp(p), fp({ ...p }));
+  assert.notEqual(fp(p), fp({ ...p, lastMergeSourceCommit: { commitId: OLD } }), "push");
+  assert.notEqual(fp(p), fp({ ...p, reviewers: [{ id: "r1", vote: 10 }] }), "vote");
+  assert.notEqual(fp(p), fp(p, ["x", "y"]), "label");
+  assert.notEqual(fp(p), fp({ ...p, mergeStatus: "conflicts" }), "conflict");
 });

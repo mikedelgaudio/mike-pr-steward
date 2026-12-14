@@ -27,6 +27,12 @@ export interface WatchConfig {
   handleExistingComments: boolean;
   /** Safety cap on agent runs per PR. 0 = no cap: it keeps going until green or stuck. */
   maxRunsPerPr: number;
+  /**
+   * Longest gap between full reads of a quiet PR (comments, checks). PRs whose list
+   * fingerprint hasn't changed for a while are read less often, up to this. 0 = read
+   * every PR every poll.
+   */
+  maxIdlePollSeconds: number;
   /** Give up when the same checks still fail after this many pushed fixes in a row. */
   stuckAfter: number;
   /** A trusted comment starting with this gives the steward instructions for that PR. */
@@ -154,6 +160,7 @@ export function buildWatch(w: Raw, d: Raw, where: string, baseDir = process.cwd(
     handleExistingComments: pick(w.handle_existing_comments, d.handle_existing_comments, true),
     maxRunsPerPr: pick(w.max_runs_per_pr, d.max_runs_per_pr, 0),
     stuckAfter: pick(w.stuck_after, d.stuck_after, 3),
+    maxIdlePollSeconds: pick(w.max_idle_poll_seconds, d.max_idle_poll_seconds, 900),
     mention: pick(w.mention, d.mention, "@steward"),
     fixCi: pick(w.fix_ci, d.fix_ci, true),
     fixConflicts: pick(w.fix_conflicts, d.fix_conflicts, true),

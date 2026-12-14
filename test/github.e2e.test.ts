@@ -6,6 +6,8 @@
 //   unchecked, or with the wrong merge method.
 // - Turning it off doesn't use the auto-merge switch (and merges or closes instead).
 // - With only my PRs, everyone's PRs are still listed.
+// - A PR's fingerprint misses a change (a comment, a finished check), so a quiet PR is
+//   read late; or it changes when nothing did, so nothing is ever skipped.
 // - A changes-requested review or an existing auto-merge isn't noticed.
 // - A flaky re-run re-runs the same workflow run twice, or tries to re-run non-Actions checks.
 
@@ -15,7 +17,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { after, before, test } from "node:test";
 import type { WatchConfig } from "../src/config.js";
-import { GitHubProvider } from "../src/providers/github.js";
+import { GitHubProvider, mapPr } from "../src/providers/github.js";
 import type { PullRequest } from "../src/types.js";
 
 let dir: string;
@@ -87,4 +89,13 @@ test("only my PRs: the list is filtered by GitHub", async () => {
   writeFileSync(argsFile, "");
   await provider().listOpen();
   assert.ok(!calls()[0].includes("--author"));
+});
+
+test("the fingerprint moves with comments (updatedAt) and check results, and only then", () => {
+  const base = { number: 1, headRefOid: "abc", mergeable: "MERGEABLE", updatedAt: "2026-12-01T00:00:00Z", labels: [{ name: "x" }],
+    statusCheckRollup: [{ __typename: "CheckRun", name: "unit", status: "IN_PROGRESS" }] };
+  const fp = (p: any) => mapPr(p).fingerprint;
+  assert.equal(fp(base), fp({ ...base }), "same data, same fingerprint");
+  assert.notEqual(fp(base), fp({ ...base, updatedAt: "2026-12-01T00:05:00Z" }), "a comment moves updatedAt");
+  assert.notEqual(fp(base), fp({ ...base, statusCheckRollup: [{ __typename: "CheckRun", name: "unit", status: "COMPLETED", conclusion: "FAILURE" }] }), "a check finished");
 });

@@ -4,7 +4,7 @@ import type { WatchConfig } from "../config.js";
 
 const FAIL_CONCLUSIONS = new Set(["FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"]);
 const PR_FIELDS =
-  "number,title,url,headRefName,baseRefName,headRefOid,isDraft,isCrossRepository,mergeable,statusCheckRollup,labels,author,reviewDecision,autoMergeRequest";
+  "number,title,url,headRefName,baseRefName,headRefOid,isDraft,isCrossRepository,mergeable,statusCheckRollup,labels,author,reviewDecision,autoMergeRequest,updatedAt";
 
 const TRANSIENT_GH = /HTTP (408|429|5\d\d)|rate limit|timed out|timeout|connection (reset|refused)|EOF|TLS handshake|i\/o|could not resolve host|no such host|network is unreachable/i;
 /** After GitHub rate-limits us, no `gh` calls go out before this time. */
@@ -80,6 +80,13 @@ export function mapPr(p: any): PullRequest {
     authorIsBot: !!p.author?.is_bot || login.endsWith("[bot]"),
     changesRequested: p.reviewDecision === "CHANGES_REQUESTED",
     autoMerge: !!p.autoMergeRequest,
+    // updatedAt moves on comments, reviews, pushes and label changes; check results don't
+    // move it, so their states are included.
+    fingerprint: JSON.stringify([
+      p.updatedAt, p.headRefOid, p.mergeable, !!p.isDraft, p.reviewDecision, !!p.autoMergeRequest,
+      (p.labels ?? []).map((l: any) => l.name).sort(),
+      mapRollup(p.statusCheckRollup).map((c) => `${c.name}:${c.state}`).sort(),
+    ]),
     raw: p,
   };
 }

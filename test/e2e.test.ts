@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, before, test } from "node:test";
@@ -10,7 +10,7 @@ import { createAgent } from "../src/agents/index.js";
 import type { WatchConfig } from "../src/config.js";
 import { Runner } from "../src/runner.js";
 import { State } from "../src/state.js";
-import { cloneDir, gitBackoff, stopWatching, tick, worktreeDir, type Ctx, type Watch } from "../src/steward.js";
+import { adaptivePolling, cloneDir, gitHost, resetMemory, stopWatching, tick, worktreeDir, type Ctx, type Watch } from "../src/steward.js";
 import { recentLines } from "../src/log.js";
 import { ProviderError, type Check, type Comment, type Provider, type PullRequest } from "../src/types.js";
 
@@ -35,6 +35,8 @@ interface FakePr {
   conflicting: boolean | null;
   draft?: boolean;
   author?: string;
+  /** Bumped to change the PR's list fingerprint (like a new vote or label). */
+  touched?: number;
   changesRequested?: boolean;
   autoMerge?: boolean;
 }
@@ -77,12 +79,15 @@ class FakeProvider implements Provider {
         isDraft: !!p.draft, isFork: false, conflicting: p.conflicting, labels: [...p.labels],
         author: p.author ?? "mike", authorId: p.author ?? "mike", authorIsBot: false, raw: {},
         changesRequested: !!p.changesRequested, autoMerge: !!p.autoMerge,
+        fingerprint: JSON.stringify([sh(this.origin, "rev-parse", `refs/heads/${p.branch}`), p.labels, p.conflicting,
+          !!p.draft, !!p.changesRequested, !!p.autoMerge, p.touched ?? 0]),
       }));
   }
   async isOpen(pr: PullRequest) { return !this.find(pr).closed; }
   async checks(pr: PullRequest) { this.checksReads++; return this.find(pr).checks; }
   async failedLogs() { return {}; }
-  async comments(pr: PullRequest) { return this.find(pr).comments; }
+  commentReads = 0;
+  async comments(pr: PullRequest) { this.commentReads++; return this.find(pr).comments; }
   async recentComments(_prs: PullRequest[], since: string) {
     this.commentScans++;
     return this.prs.flatMap((p) =>
@@ -161,6 +166,7 @@ interface SetupOpts {
 }
 
 function setup(name: string, opts: SetupOpts & { origin?: string } = {}) {
+  resetMemory();
   const branches = opts.branches ?? ["feature"];
   const origin = opts.origin ?? makeOrigin(name, branches, !!opts.conflict);
   const provider = new FakeProvider(origin, branches);
@@ -171,7 +177,7 @@ function setup(name: string, opts: SetupOpts & { origin?: string } = {}) {
   };
   const cfg: WatchConfig = {
     provider: "github", label: LABEL, start: opts.start ?? "label", authors: [], stopCommand: "@steward stop", startCommand: "@steward start",
-    includeDrafts: false, handleExistingComments: true, maxRunsPerPr: 0, stuckAfter: 3, logTailLines: 50,
+    includeDrafts: false, handleExistingComments: true, maxRunsPerPr: 0, stuckAfter: 3, logTailLines: 50, maxIdlePollSeconds: 900,
     mention: "@steward", fixCi: true, fixConflicts: true, addressComments: true, replyToComments: true,
     rerunFlaky: true, regenerateLockfiles: true,
     trust: "any", trustedUsers: [], includeBots: true, resolveThreads: true, extraAllowedTools: [], ownerInstructions: [],
@@ -1115,8 +1121,8 @@ test("a failing git host is backed off, not retried every poll, and work resumes
   const name = "git-backoff";
   const { provider, poll } = setup(name);
   provider.pr1.comments = [review("inline:1")];
-  const saved = { ...gitBackoff };
-  gitBackoff.baseMs = 1500;
+  const saved = { ...gitHost };
+  gitHost.baseMs = 1500;
   provider.gitDown = true;
   try {
     const mark = recentLines().length;
@@ -1134,7 +1140,7 @@ test("a failing git host is backed off, not retried every poll, and work resumes
     await poll();
     assert.equal(provider.replies.length, 1, "(4) recovers once the host is back");
   } finally {
-    Object.assign(gitBackoff, saved);
+    Object.assign(gitHost, saved);
   }
 });
 
@@ -1151,4 +1157,118 @@ test("with only my PRs, the list is narrowed at the source and other people's PR
   const anyone = setup("anyone", { cfg: { authors: [] } });
   await anyone.poll();
   assert.ok(anyone.provider.listCalls.every((c) => !c.onlyMine), "no filter when watching everyone's PRs");
+});
+
+// ---- skipping work when nothing changed ---------------------------------------
+//
+// Ways this could go wrong, written before the code:
+//  1. It skips a fetch it needed: the PR was pushed to, so the agent works on old code
+//     (and its push is rejected), or it resolves a conflict against a stale base.
+//  2. It never skips: a run triggered only by a new comment still fetches.
+//  3. The base branch is never refreshed, so merges and diffs drift out of date.
+//  4. A quiet PR's change (push, label, conflict, vote, review) waits for the slow
+//     interval instead of being seen on the next poll.
+//  5. A PR with checks still running is slowed down, so their results are seen late.
+//  6. A PR the steward just worked on (or has new comments) is slowed down right away.
+//  7. A quiet PR is never read again, so a new comment is never seen.
+//  8. Turning adaptive polling off doesn't restore reading every PR every poll.
+
+const fetchStamp = (ctx: Ctx, provider: FakeProvider) => {
+  const f = join(cloneDir(ctx.workdir, provider.id), ".git", "FETCH_HEAD");
+  return existsSync(f) ? statSync(f).mtimeMs : 0;
+};
+const tick20 = () => new Promise((r) => setTimeout(r, 20));
+
+test("a run fetches only what changed: nothing for a comment, the branch after a push, the base for a merge", async () => {
+  const { origin, provider, ctx, poll } = setup("skip-fetch");
+  provider.pr1.comments = [review("inline:1")];
+  await poll(); // first run: clone and fetch
+  let stamp = fetchStamp(ctx, provider);
+  assert.ok(stamp > 0);
+
+  await tick20();
+  provider.pr1.comments.push(review("inline:2", "alice", "one more"));
+  await poll();
+  assert.equal(provider.replies.length, 2, "the comment was handled");
+  assert.equal(fetchStamp(ctx, provider), stamp, "(2) no fetch: our copy already matched the PR (after our own push)");
+
+  await tick20();
+  pushToFeature(origin, "skip-fetch");
+  const theirs = head(origin);
+  provider.pr1.comments.push(review("inline:3", "alice", "and this"));
+  await poll();
+  assert.ok(fetchStamp(ctx, provider) > stamp, "(1) the PR was pushed to, so it fetched");
+  assert.equal(sh(origin, "merge-base", "--is-ancestor", theirs, head(origin)), "", "(1) the fix sits on top of the new push");
+  stamp = fetchStamp(ctx, provider);
+
+  // The base moves on and the PR now conflicts: the merge must use the latest base.
+  await tick20();
+  commitTo(origin, "main", { "app.txt": "main moved\n" }, "skip-fetch");
+  provider.pr1.conflicting = true;
+  await poll();
+  const parents = sh(origin, "log", "-1", "--format=%P", "refs/heads/feature").split(" ");
+  assert.ok(parents.includes(head(origin, "main")), "(1) merged the current base, not a stale copy");
+
+  // Base branches are refreshed once they're older than the limit.
+  const saved = gitHost.baseMaxAgeMs;
+  gitHost.baseMaxAgeMs = 0;
+  try {
+    stamp = fetchStamp(ctx, provider);
+    await tick20();
+    provider.pr1.comments.push(review("inline:4", "alice", "last one"));
+    await poll();
+    assert.ok(fetchStamp(ctx, provider) > stamp, "(3) an old base copy is refreshed");
+  } finally {
+    gitHost.baseMaxAgeMs = saved;
+  }
+});
+
+test("quiet, unchanged PRs are read less often; any change, running checks or recent activity keeps them fast", async () => {
+  const saved = { ...adaptivePolling };
+  try {
+    // Recently active: read every poll.
+    Object.assign(adaptivePolling, { quietAfterMs: 60_000, slowAfterMs: 120_000, midIntervalMs: 60_000 });
+    const fresh = setup("adaptive-fresh");
+    green(fresh.provider.pr1);
+    await fresh.poll();
+    await fresh.poll();
+    await fresh.poll();
+    assert.equal(fresh.provider.commentReads, 3, "(6) not slowed down while recently active");
+
+    // Quiet straight away (for the test): unchanged PRs are skipped between reads.
+    Object.assign(adaptivePolling, { quietAfterMs: 0, slowAfterMs: 120_000, midIntervalMs: 400 });
+    const { provider, poll } = setup("adaptive-quiet");
+    green(provider.pr1);
+    await poll();
+    await poll();
+    await poll();
+    assert.equal(provider.commentReads, 1, "unchanged and quiet: read once");
+
+    provider.pr1.touched = 1; // e.g. a new vote or label
+    await poll();
+    assert.equal(provider.commentReads, 2, "(4) a fingerprint change is read on the next poll");
+
+    await new Promise((r) => setTimeout(r, 450));
+    provider.pr1.comments = [review("inline:1")];
+    await poll();
+    assert.equal(provider.replies.length, 1, "(7) a quiet PR is still read once its interval passes");
+
+    // Checks still running keep it fast.
+    const running = setup("adaptive-pending");
+    running.provider.pr1.checks = [{ name: "unit", state: "pending", url: "" }];
+    await running.poll();
+    await running.poll();
+    await running.poll();
+    assert.equal(running.provider.commentReads, 3, "(5) running checks are read every poll");
+
+    // Turned off: every PR every poll.
+    const off = setup("adaptive-off", { cfg: { maxIdlePollSeconds: 0 } });
+    green(off.provider.pr1);
+    await off.poll();
+    await off.poll();
+    await off.poll();
+    assert.equal(off.provider.commentReads, 3, "(8) max_idle_poll_seconds = 0 reads every poll");
+  } finally {
+    Object.assign(adaptivePolling, saved);
+  }
 });

@@ -7,6 +7,8 @@ export interface PrState {
   seen: string[] | null;
   runs: number;
   gaveUp: boolean;
+  /** Checks were still running at the last read: keep reading every poll. */
+  checksPending?: boolean;
   /** Failing checks after the steward's last pushed fixes, and how many fixes in a row left them failing. */
   ciStreak?: { sig: string; count: number };
   /** "@steward ..." instructions left on this PR, oldest first. They apply to every later run. */

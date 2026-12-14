@@ -105,6 +105,12 @@ export function mapAdoPr(p: any, labels: string[], webBase: string, repo: string
     authorIsBot: /build service|project collection build/i.test(display),
     changesRequested: (p.reviewers ?? []).some((r: any) => BLOCKING_VOTES.has(Number(r.vote))),
     autoMerge: !!p.autoCompleteSetBy?.id && p.autoCompleteSetBy.id !== NO_ONE,
+    // The list doesn't show comments or build results, so quiet PRs still need a full
+    // read now and then (see adaptive polling).
+    fingerprint: JSON.stringify([
+      p.lastMergeSourceCommit?.commitId, p.lastMergeTargetCommit?.commitId, p.mergeStatus, !!p.isDraft, p.status,
+      [...labels].sort(), (p.reviewers ?? []).map((r: any) => `${r.id}:${r.vote}`).sort(), p.autoCompleteSetBy?.id ?? "",
+    ]),
     raw: p,
   };
 }

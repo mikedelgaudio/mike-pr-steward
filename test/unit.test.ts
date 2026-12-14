@@ -113,7 +113,7 @@ test("config rejects write trust on azure devops", () => {
 test("context includes comment ids and conflict instructions", () => {
   const ctx = buildTask({
     providerId: "github:a/b",
-    pr: { id: "3", title: "T", url: "u", headBranch: "f", baseBranch: "main", headSha: "s", isDraft: false, isFork: false, conflicting: true, labels: [], author: "a", authorId: "a", authorIsBot: false, changesRequested: false, autoMerge: false, raw: {} },
+    pr: { id: "3", title: "T", url: "u", headBranch: "f", baseBranch: "main", headSha: "s", isDraft: false, isFork: false, conflicting: true, labels: [], author: "a", authorId: "a", authorIsBot: false, changesRequested: false, autoMerge: false, fingerprint: "", raw: {} },
     failing: [],
     logs: {},
     conflictFiles: ["x.ts"],
