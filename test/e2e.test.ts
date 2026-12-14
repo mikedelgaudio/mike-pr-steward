@@ -10,7 +10,7 @@ import { createAgent } from "../src/agents/index.js";
 import type { WatchConfig } from "../src/config.js";
 import { Runner } from "../src/runner.js";
 import { State } from "../src/state.js";
-import { stopWatching, tick, worktreeDir, type Ctx, type Watch } from "../src/steward.js";
+import { cloneDir, gitBackoff, stopWatching, tick, worktreeDir, type Ctx, type Watch } from "../src/steward.js";
 import { recentLines } from "../src/log.js";
 import { ProviderError, type Check, type Comment, type Provider, type PullRequest } from "../src/types.js";
 
@@ -34,6 +34,7 @@ interface FakePr {
   checks: Check[];
   conflicting: boolean | null;
   draft?: boolean;
+  author?: string;
   changesRequested?: boolean;
   autoMerge?: boolean;
 }
@@ -63,15 +64,18 @@ class FakeProvider implements Provider {
   get pr1() { return this.prs[0]; }
   private find(pr: PullRequest) { return this.prs.find((p) => p.id === pr.id)!; }
 
-  async listOpen(onlyLabel?: string): Promise<PullRequest[]> {
+  listCalls: { onlyMine?: boolean }[] = [];
+  async listOpen(onlyLabel?: string, onlyMine?: boolean): Promise<PullRequest[]> {
+    this.listCalls.push({ onlyMine });
     if (this.listError) throw this.listError;
     return this.prs
       .filter((p) => !p.closed && (!onlyLabel || p.labels.includes(onlyLabel)))
+      // Deliberately ignores onlyMine, so the steward's own author check is tested too.
       .map((p) => ({
         id: p.id, title: `PR ${p.id}`, url: `http://x/${p.id}`, headBranch: p.branch, baseBranch: "main",
         headSha: sh(this.origin, "rev-parse", `refs/heads/${p.branch}`),
         isDraft: !!p.draft, isFork: false, conflicting: p.conflicting, labels: [...p.labels],
-        author: "mike", authorId: "mike", authorIsBot: false, raw: {},
+        author: p.author ?? "mike", authorId: p.author ?? "mike", authorIsBot: false, raw: {},
         changesRequested: !!p.changesRequested, autoMerge: !!p.autoMerge,
       }));
   }
@@ -110,7 +114,9 @@ class FakeProvider implements Provider {
   async ensureLabel() {}
   async addLabel(pr: PullRequest, l: string) { this.find(pr).labels.push(l); }
   async removeLabel(pr: PullRequest, l: string) { const p = this.find(pr); p.labels = p.labels.filter((x) => x !== l); }
-  async cloneUrl() { return pathToFileURL(this.origin).href; }
+  /** Set to make the git host unreachable. */
+  gitDown = false;
+  async cloneUrl() { return pathToFileURL(this.gitDown ? this.origin + ".missing" : this.origin).href; }
   async gitEnv() { return {}; }
 }
 
@@ -1073,4 +1079,76 @@ test("Claude's steward skill and .claude instructions are read from the default 
   const task = lastTask(ctx, provider);
   for (const t of ["STEWARD SKILL FROM MAIN", "DOT CLAUDE FROM MAIN", "RULES DIR FROM MAIN"]) assert.match(task, new RegExp(t), `(16) ${t}`);
   assert.doesNotMatch(task, /STEWARD SKILL FROM PR/, "(16) not from the PR branch");
+});
+
+// ---- load on the Git host and the platform API --------------------------------
+//
+// Ways the steward could overload the platform, written before the code:
+//  1. Every run fetches every branch and tag of the repo (huge on a monorepo).
+//  2. The first clone downloads all history and file contents up front.
+//  3. A fetch that fails or times out is retried every poll, so a slow fetch
+//     repeats back to back without end.
+//  4. After a failure it never tries again, or doesn't recover once the host is back.
+//  5. With "only my PRs", other people's PRs are still listed and read every poll
+//     (labels, comments), on a repo with hundreds of open PRs.
+//  6. "Only my PRs" is ignored for labeled PRs and start commands, so other people's
+//     PRs are still worked on.
+//  7. The platform's warnings that throttling is near (Retry-After on a successful
+//     response, rate-limit headers running low) are ignored until requests fail.
+
+test("each run fetches only the PR's branch, its base and the default branch, without tags", async () => {
+  const name = "targeted-fetch";
+  const origin = makeOrigin(name, ["feature", "other-a", "other-b"], false);
+  sh(origin, "tag", "v1.0", "refs/heads/main");
+  const { provider, ctx, poll } = setup(name, { origin, branches: ["feature", "other-a", "other-b"] });
+  for (const p of provider.prs.slice(1)) p.labels = [];
+  provider.pr1.comments = [review("inline:1")];
+  await poll();
+  assert.equal(provider.replies.length, 1, "the run still worked");
+  const refs = sh(cloneDir(ctx.workdir, provider.id), "for-each-ref", "--format=%(refname)").split("\n").sort();
+  assert.deepEqual(refs.filter((r) => r.startsWith("refs/remotes/") || r.startsWith("refs/tags/")), [
+    "refs/remotes/origin/HEAD", "refs/remotes/origin/feature", "refs/remotes/origin/main",
+  ], "(1)(2) no other branches, no tags");
+});
+
+test("a failing git host is backed off, not retried every poll, and work resumes once it's back", async () => {
+  const name = "git-backoff";
+  const { provider, poll } = setup(name);
+  provider.pr1.comments = [review("inline:1")];
+  const saved = { ...gitBackoff };
+  gitBackoff.baseMs = 1500;
+  provider.gitDown = true;
+  try {
+    const mark = recentLines().length;
+    await poll();
+    await poll();
+    await poll();
+    const fails = recentLines().slice(mark).filter((l) => l.msg.includes("git clone/fetch failed"));
+    assert.equal(fails.length, 1, "(3) one attempt, then it waits");
+    assert.equal(fails[0].level, "WARN");
+    assert.match(fails[0].msg, /not trying again for 2s/);
+    assert.equal(provider.replies.length, 0);
+
+    provider.gitDown = false;
+    await new Promise((r) => setTimeout(r, 1600));
+    await poll();
+    assert.equal(provider.replies.length, 1, "(4) recovers once the host is back");
+  } finally {
+    Object.assign(gitBackoff, saved);
+  }
+});
+
+test("with only my PRs, the list is narrowed at the source and other people's PRs are never worked on", async () => {
+  const { provider, poll } = setup("only-mine", { branches: ["feature", "theirs"], cfg: { authors: ["@me"] } });
+  provider.prs[1].author = "someone-else";
+  provider.prs[1].comments = [review("inline:9")];
+  provider.prs[1].checks = [failingCheck()];
+  provider.pr1.comments = [review("inline:1")];
+  await poll();
+  assert.ok(provider.listCalls.every((c) => c.onlyMine === true), "(5) the platform is asked for my PRs only");
+  assert.deepEqual(provider.replies.map((r) => r.pr), ["1"], "(6) labeled PRs by others are left alone");
+
+  const anyone = setup("anyone", { cfg: { authors: [] } });
+  await anyone.poll();
+  assert.ok(anyone.provider.listCalls.every((c) => !c.onlyMine), "no filter when watching everyone's PRs");
 });

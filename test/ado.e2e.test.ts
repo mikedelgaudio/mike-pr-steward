@@ -12,6 +12,9 @@
 //   must not be sent to fix code that has been replaced. A build that can't be matched
 //   to a commit still counts, so real failures aren't dropped.
 // - Resolving a thread must change only that thread, to the Resolved ("fixed") status.
+// - With only my PRs, other people's PRs are still listed (each costing a labels call).
+// - Throttling warnings on successful responses (Retry-After, delayed requests, usage
+//   budget nearly spent) are ignored until requests start failing.
 // - A flaky re-run retries the wrong build, or tries to retry a status that has no build.
 // - Auto-complete is set for a commit nobody checked (pushed after the check), under the
 //   wrong identity or merge strategy, or a rejecting / waiting reviewer goes unnoticed.
@@ -252,4 +255,42 @@ test("re-running flaky build validations retries just those builds", async () =>
   const names = await provider().rerunFailed({ id: "1" } as PullRequest, [...failing]);
   assert.deepEqual(names, ["ci"]);
   assert.deepEqual(hits.map((h) => [h.method, h.path]), [["PATCH", "/org/Proj/_apis/build/builds/11"]]);
+});
+
+test("only my PRs: the list asks for the signed-in user's PRs, so others cost nothing", async () => {
+  routes.set("GET /org/_apis/connectionData", () => ({ json: { authenticatedUser: { id: "me-id" } } }));
+  routes.set(`GET ${P}/pullrequests`, (_req, url) => ({
+    json: { value: url.searchParams.get("searchCriteria.creatorId") === "me-id" ? [adoPr(1)] : [adoPr(1), adoPr(2), adoPr(3)] },
+  }));
+  const prs = await provider().listOpen(undefined, true);
+  assert.deepEqual(prs.map((p) => p.id), ["1"]);
+  const list = hits.filter((h) => h.path === `${P}/pullrequests`);
+  assert.equal(list.length, 1);
+});
+
+test("throttling warnings on successful responses pause requests before they fail", async () => {
+  const cases: [string, Record<string, string>][] = [
+    ["Retry-After", { "Retry-After": "30" }],
+    ["delayed", { "X-RateLimit-Delay": "2.5" }],
+    ["budget low", { "X-RateLimit-Limit": "200", "X-RateLimit-Remaining": "10", "X-RateLimit-Reset": String(Math.floor(Date.now() / 1000) + 120) }],
+  ];
+  for (const [what, headers] of cases) {
+    hits = [];
+    routes.set(`GET ${P}/pullrequests`, () => ({ headers, json: { value: [] } }));
+    const p = provider();
+    assert.deepEqual(await p.listOpen(), [], `${what}: the response itself is still used`);
+    await rejects(p.listOpen(), (e) => {
+      assert.equal(e.transient, true);
+      assert.match(e.message, /rate limited, retrying in \d+s/);
+    });
+    assert.equal(hits.length, 1, `${what}: the next request never went out`);
+  }
+
+  // Plenty of budget left: no pause.
+  hits = [];
+  routes.set(`GET ${P}/pullrequests`, () => ({ headers: { "X-RateLimit-Limit": "200", "X-RateLimit-Remaining": "150" }, json: { value: [] } }));
+  const p = provider();
+  await p.listOpen();
+  await p.listOpen();
+  assert.equal(hits.length, 2);
 });

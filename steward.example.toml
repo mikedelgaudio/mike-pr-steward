@@ -36,7 +36,9 @@ label = "mike-pr-steward-watching"
 #          access), like PR Steward's "On" setting. PRs already open on the first
 #          run start at their next push.
 start = "label"
-# With start = "auto", limit to these authors. "@me" = the signed-in account.
+# Only work on PRs by these authors, in every start mode. "@me" = the signed-in
+# account; ["@me"] alone also makes GitHub / Azure DevOps list only your PRs, which
+# keeps API use low on repos with many open PRs. [] = anyone's PRs.
 authors = ["@me"]
 # A trusted comment containing these starts or stops the steward on a PR.
 start_command = "@steward start"    # "" turns start-by-comment off

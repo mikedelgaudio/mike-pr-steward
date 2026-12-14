@@ -1,4 +1,5 @@
 import { run } from "../exec.js";
+import { log } from "../log.js";
 import { isTransientStatus, ProviderError, type Check, type Comment, type MergeMethod, type Provider, type PullRequest } from "../types.js";
 import type { WatchConfig } from "../config.js";
 import { gitHeaderEnv } from "./github.js";
@@ -195,11 +196,7 @@ export class AzureDevOpsProvider implements Provider {
       throw new ProviderError(`${what}: ${reason}`, true);
     }
 
-    // Azure DevOps asks clients to slow down with Retry-After (on 429, and sometimes 503).
-    const retryAfter = Number(res.headers.get("retry-after"));
-    if (retryAfter > 0 && (res.status === 429 || res.status === 503)) {
-      this.backoffUntil = Date.now() + Math.min(retryAfter, 3600) * 1000;
-    }
+    this.noteThrottling(res, what);
     if (res.status === 401 && !retriedAuth && this.cfg.auth !== "pat") {
       // The cached az token may have been revoked or expired early: get a fresh one once.
       this.token = null;
@@ -217,6 +214,42 @@ export class AzureDevOpsProvider implements Provider {
     return init.text ? res.text() : res.json();
   }
 
+  /**
+   * Slow down when Azure DevOps says to, before requests start failing: Retry-After on
+   * any response, requests already being delayed, or the usage budget nearly spent.
+   * (Its limit is a budget per user, shared with git traffic and everything else.)
+   */
+  private noteThrottling(res: Response, what: string): void {
+    const now = Date.now();
+    const h = (n: string) => res.headers.get(n);
+    let until = 0;
+    let why = "";
+    const retryAfter = Number(h("retry-after"));
+    if (retryAfter > 0) {
+      until = now + Math.min(retryAfter, 3600) * 1000;
+      why = `asked to wait ${retryAfter}s`;
+    }
+    const delay = Number(h("x-ratelimit-delay"));
+    if (delay > 0 && until < now + 60_000) {
+      until = now + 60_000;
+      why = `requests are being delayed ${delay}s`;
+    }
+    const limit = Number(h("x-ratelimit-limit"));
+    const remaining = Number(h("x-ratelimit-remaining"));
+    if (h("x-ratelimit-remaining") !== null && limit > 0 && remaining < limit * 0.1) {
+      const reset = Number(h("x-ratelimit-reset")) * 1000;
+      const t = Math.min(reset > now ? reset : now + 60_000, now + 300_000);
+      if (t > until) {
+        until = t;
+        why = `usage budget nearly spent (${remaining} of ${limit} left)`;
+      }
+    }
+    if (until > this.backoffUntil) {
+      if (this.backoffUntil < now) log.warn(`${this.id}: Azure DevOps ${why} (${what}); pausing requests for ${Math.ceil((until - now) / 1000)}s`);
+      this.backoffUntil = until;
+    }
+  }
+
   /** GET a list endpoint and follow $skip paging until a short page comes back. */
   private async list(path: string): Promise<any[]> {
     const sep = path.includes("?") ? "&" : "?";
@@ -232,9 +265,12 @@ export class AzureDevOpsProvider implements Provider {
     return `git/repositories/${encodeURIComponent(this.repo)}${rest}`;
   }
 
-  async listOpen(onlyLabel?: string): Promise<PullRequest[]> {
+  async listOpen(onlyLabel?: string, onlyMine?: boolean): Promise<PullRequest[]> {
     const out: PullRequest[] = [];
-    for (const p of await this.list(this.repoPath("/pullrequests?searchCriteria.status=active"))) {
+    // Labels aren't in the list response, so each listed PR costs another request:
+    // list only the signed-in user's PRs when that's all that's watched.
+    const mine = onlyMine ? `&searchCriteria.creatorId=${encodeURIComponent(await this.currentUserId())}` : "";
+    for (const p of await this.list(this.repoPath(`/pullrequests?searchCriteria.status=active${mine}`))) {
       let labels: string[] | undefined = p.labels?.filter((l: any) => l.active !== false).map((l: any) => l.name);
       if (!labels) {
         const l = await this.api(this.repoPath(`/pullrequests/${p.pullRequestId}/labels`));

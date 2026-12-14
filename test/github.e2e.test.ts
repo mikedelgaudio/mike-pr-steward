@@ -5,6 +5,7 @@
 // - Auto-merge is turned on without pinning the head commit, so a later push could merge
 //   unchecked, or with the wrong merge method.
 // - Turning it off doesn't use the auto-merge switch (and merges or closes instead).
+// - With only my PRs, everyone's PRs are still listed.
 // - A changes-requested review or an existing auto-merge isn't noticed.
 // - A flaky re-run re-runs the same workflow run twice, or tries to re-run non-Actions checks.
 
@@ -76,4 +77,14 @@ test("flaky re-runs ask GitHub to re-run each failed Actions run once", async ()
   ]);
   assert.deepEqual(names, ["unit", "lint"]);
   assert.deepEqual(calls(), [["run", "rerun", "42", "--failed", "--repo", "me/app"]]);
+});
+
+test("only my PRs: the list is filtered by GitHub", async () => {
+  writeFileSync(argsFile, "");
+  await provider().listOpen(undefined, true);
+  const args = calls()[0];
+  assert.deepEqual(args.slice(args.indexOf("--author"), args.indexOf("--author") + 2), ["--author", "@me"]);
+  writeFileSync(argsFile, "");
+  await provider().listOpen();
+  assert.ok(!calls()[0].includes("--author"));
 });

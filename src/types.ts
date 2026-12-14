@@ -66,8 +66,11 @@ export interface Provider {
    */
   readonly startScanSeconds?: number;
 
-  /** Open PRs. With onlyLabel set, providers may filter server-side. */
-  listOpen(onlyLabel?: string): Promise<PullRequest[]>;
+  /**
+   * Open PRs. With onlyLabel set, providers may filter server-side. With onlyMine set,
+   * they must: only PRs by the signed-in account are listed (and read).
+   */
+  listOpen(onlyLabel?: string, onlyMine?: boolean): Promise<PullRequest[]>;
   /** Is the PR still open right now (not merged, closed, or abandoned)? */
   isOpen(pr: PullRequest): Promise<boolean>;
   checks(pr: PullRequest): Promise<Check[]>;

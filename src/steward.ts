@@ -23,8 +23,18 @@ export interface Watch {
   cfg: WatchConfig;
 }
 
-const git = (args: string[], cwd: string, env: Record<string, string> = {}, check = true) =>
-  run("git", args, { cwd, env, check, timeoutMs: 900_000 });
+const git = (args: string[], cwd: string, env: Record<string, string> = {}, check = true, timeoutMs = 900_000) =>
+  run("git", args, { cwd, env, check, timeoutMs });
+
+/**
+ * Git host backoff, per repo. A failed or timed-out clone/fetch is not retried until
+ * this passes, doubling each time, so a slow or throttled host isn't hit every poll.
+ */
+export const gitBackoff = { baseMs: 60_000, maxMs: 3_600_000, fetchTimeoutMs: 600_000 };
+const fetchFailures = new Map<string, { count: number; until: number }>();
+
+/** The repo's git host is in backoff: the run is skipped, not failed. */
+class GitBackoff extends Error {}
 
 const hasLabel = (pr: PullRequest, label: string) => pr.labels.some((l) => l.toLowerCase() === label.toLowerCase());
 const mentions = (body: string, phrase: string) => !!phrase && body.toLowerCase().includes(phrase.toLowerCase());
@@ -68,23 +78,52 @@ async function gitPath(dir: string, name: string): Promise<string> {
   return resolve(dir, out);
 }
 
+/**
+ * Clone once, then fetch only what this PR needs: its branch, its base, and the default
+ * branch (for instruction files). Never all branches or tags, which on a large monorepo
+ * is a huge transfer every run.
+ */
+async function syncClone(ctx: Ctx, provider: Provider, pr: PullRequest, main: string, env: Record<string, string>) {
+  if (!existsSync(join(main, ".git"))) {
+    mkdirSync(join(ctx.workdir, "repos"), { recursive: true });
+    await git(["clone", "--no-checkout", "--single-branch", "--no-tags", await provider.cloneUrl(), main],
+      ctx.workdir, env, true, gitBackoff.fetchTimeoutMs);
+  }
+  // The task file lives at each worktree's root; never let it be committed.
+  const exclude = join(main, ".git", "info", "exclude");
+  mkdirSync(join(main, ".git", "info"), { recursive: true });
+  const cur = existsSync(exclude) ? readFileSync(exclude, "utf8") : "";
+  if (!cur.split(/\r?\n/).includes(TASK_FILE)) writeFileSync(exclude, `${cur}${cur.endsWith("\n") || !cur ? "" : "\n"}${TASK_FILE}\n`);
+
+  const head = await git(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], main, {}, false);
+  const def = head.code === 0 ? head.stdout.trim().replace(/^origin\//, "") : "";
+  const branches = [...new Set([pr.headBranch, pr.baseBranch, def].filter(Boolean))];
+  await git(["fetch", "--no-tags", "origin", ...branches.map((b) => `+refs/heads/${b}:refs/remotes/origin/${b}`)],
+    main, env, true, gitBackoff.fetchTimeoutMs);
+}
+
 /** Fetch the repo and make sure this PR has a worktree. Fetching is serialized per repo. */
 async function prepareWorktree(ctx: Ctx, provider: Provider, pr: PullRequest): Promise<string> {
   const main = cloneDir(ctx.workdir, provider.id);
   const wt = worktreeDir(ctx.workdir, provider.id, pr.id);
   await ctx.runner.withLock(`repo:${provider.id}`, async () => {
-    const env = await provider.gitEnv();
-    if (!existsSync(join(main, ".git"))) {
-      mkdirSync(join(ctx.workdir, "repos"), { recursive: true });
-      await git(["clone", "--no-checkout", await provider.cloneUrl(), main], ctx.workdir, env);
+    const backoff = fetchFailures.get(provider.id);
+    if (backoff && Date.now() < backoff.until) {
+      throw new GitBackoff(`${provider.id}: git host in backoff for ${Math.ceil((backoff.until - Date.now()) / 1000)}s more`);
     }
-    // The task file lives at each worktree's root; never let it be committed.
-    const exclude = join(main, ".git", "info", "exclude");
-    mkdirSync(join(main, ".git", "info"), { recursive: true });
-    const cur = existsSync(exclude) ? readFileSync(exclude, "utf8") : "";
-    if (!cur.split(/\r?\n/).includes(TASK_FILE)) writeFileSync(exclude, `${cur}${cur.endsWith("\n") || !cur ? "" : "\n"}${TASK_FILE}\n`);
-
-    await git(["fetch", "origin", "--prune"], main, env);
+    const env = await provider.gitEnv();
+    try {
+      await syncClone(ctx, provider, pr, main, env);
+      fetchFailures.delete(provider.id);
+    } catch (e) {
+      // A branch that's gone is this PR's problem, not the host's.
+      if (/couldn't find remote ref/i.test((e as Error).message)) throw e;
+      const count = (fetchFailures.get(provider.id)?.count ?? 0) + 1;
+      const wait = Math.min(gitBackoff.baseMs * 2 ** (count - 1), gitBackoff.maxMs);
+      fetchFailures.set(provider.id, { count, until: Date.now() + wait });
+      log.warn(`${provider.id}: git clone/fetch failed; not trying again for ${Math.round(wait / 1000)}s: ${(e as Error).message.slice(-500)}`);
+      throw new GitBackoff((e as Error).message);
+    }
     if (!existsSync(join(wt, ".git"))) {
       await git(["worktree", "prune"], main, {}, false);
       mkdirSync(join(wt, ".."), { recursive: true });
@@ -172,17 +211,22 @@ async function selectNewComments(provider: Provider, pr: PullRequest, st: { seen
   return { fresh, allIds };
 }
 
+/** `authors = ["@me"]` lets the platform filter the list itself, so other people's PRs are never read. */
+const onlyMine = (cfg: WatchConfig) => cfg.authors.length === 1 && cfg.authors[0] === "@me";
+
+/** Is this PR by one of the configured authors? Applies in every mode. Empty list = anyone. */
+async function authorAllowed(provider: Provider, cfg: WatchConfig, pr: PullRequest): Promise<boolean> {
+  if (!cfg.authors.length) return true;
+  const me = cfg.authors.includes("@me") ? await provider.currentUserId() : null;
+  return cfg.authors.some((a) =>
+    a === "@me" ? pr.authorId === me : a.toLowerCase() === pr.author.toLowerCase() || a === pr.authorId,
+  );
+}
+
 /** Should auto mode start stewarding this (unlabeled) PR? Mirrors PR Steward's defaults. */
 async function eligibleForAuto(provider: Provider, cfg: WatchConfig, pr: PullRequest): Promise<boolean> {
   if (pr.isFork || pr.authorIsBot) return false;
   if (pr.isDraft && !cfg.includeDrafts) return false;
-  if (cfg.authors.length) {
-    const me = cfg.authors.includes("@me") ? await provider.currentUserId() : null;
-    const ok = cfg.authors.some((a) =>
-      a === "@me" ? pr.authorId === me : a.toLowerCase() === pr.author.toLowerCase() || a === pr.authorId,
-    );
-    if (!ok) return false;
-  }
   return provider.authorCanWrite(pr);
 }
 
@@ -364,7 +408,14 @@ export async function workPr(
     return true;
   };
 
-  const dir = await prepareWorktree(ctx, provider, pr);
+  let dir: string;
+  try {
+    dir = await prepareWorktree(ctx, provider, pr);
+  } catch (e) {
+    if (!(e instanceof GitBackoff)) throw e;
+    log.debug(`${key}: skipped: ${e.message}`);
+    return;
+  }
   if (await cancelled(dir)) return;
   const head = (await git(["rev-parse", "HEAD"], dir)).stdout.trim();
   if (head !== sha) {
@@ -584,7 +635,9 @@ export async function tick(ctx: Ctx, watches: Watch[]): Promise<void> {
     try {
       // Unlabeled PRs are needed too, for auto mode and start commands.
       const needAll = cfg.start === "auto" || !!cfg.startCommand;
-      prs = await provider.listOpen(needAll ? undefined : cfg.label);
+      const listed = await provider.listOpen(needAll ? undefined : cfg.label, onlyMine(cfg));
+      prs = [];
+      for (const p of listed) if (await authorAllowed(provider, cfg, p)) prs.push(p);
     } catch (e) {
       reportError(provider.id, "listing PRs failed", e);
       continue;

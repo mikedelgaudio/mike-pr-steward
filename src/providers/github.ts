@@ -96,9 +96,10 @@ export class GitHubProvider implements Provider {
     this.id = `github:${this.repo}`;
   }
 
-  async listOpen(onlyLabel?: string): Promise<PullRequest[]> {
+  async listOpen(onlyLabel?: string, onlyMine?: boolean): Promise<PullRequest[]> {
     const args = ["pr", "list", "--repo", this.repo, "--state", "open", "--limit", "1000", "--json", PR_FIELDS];
     if (onlyLabel) args.push("--label", onlyLabel);
+    if (onlyMine) args.push("--author", "@me");
     return ((await ghJson<any[]>(args)) ?? []).map(mapPr);
   }
 
